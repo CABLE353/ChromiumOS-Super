@@ -1,0 +1,5 @@
+#!/bin/bash
+# Runs the ChromeOS host updater from inside the Debian chroot
+exec sudo chroot /proc/1/root /usr/bin/env \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    /usr/bin/update-superos "$@"

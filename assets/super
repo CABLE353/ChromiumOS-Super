@@ -1,0 +1,106 @@
+#!/bin/bash
+# ChromiumOS Super - Sommelier X11 & Native Wayland Application Wrapper
+
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
+export PULSE_SERVER="${PULSE_SERVER:-unix:/run/superos-audio/pulse.sock}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/1000/bus}"
+
+[ -S "$XDG_RUNTIME_DIR/wayland-0" ] || [ -L "$XDG_RUNTIME_DIR/wayland-0" ] || export XDG_RUNTIME_DIR="/run/chrome"
+
+pick_drm_device() {
+    if [ -n "${SUPER_DRM_DEVICE:-}" ] && [ -e "$SUPER_DRM_DEVICE" ]; then
+        echo "$SUPER_DRM_DEVICE"
+        return 0
+    fi
+
+    local want node name drv
+    for want in i915 xe amdgpu radeon; do
+        for node in /dev/dri/renderD*; do
+            [ -e "$node" ] || continue
+            name="${node##*/}"
+            drv="$(basename "$(readlink -f "/sys/class/drm/$name/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+            [ "$drv" = "$want" ] && { echo "$node"; return 0; }
+        done
+    done
+
+    for node in /dev/dri/renderD*; do
+        [ -e "$node" ] || continue
+        name="${node##*/}"
+        drv="$(basename "$(readlink -f "/sys/class/drm/$name/device/driver" 2>/dev/null)" 2>/dev/null || true)"
+        [ "$drv" != "nouveau" ] && { echo "$node"; return 0; }
+    done
+
+    for node in /dev/dri/renderD*; do
+        [ -e "$node" ] && { echo "$node"; return 0; }
+    done
+    return 1
+}
+
+MODE="x11"
+USE_SW="${SUPER_SW:-0}"
+DRM_DEV=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -w|--wayland) MODE="wayland"; shift ;;
+        --gpu)        DRM_DEV="${2:-}"; shift 2 ;;
+        --sw)         USE_SW=1; shift ;;
+        --info)
+            DET_DEV="$(pick_drm_device || echo "none")"
+            DET_DRV="none"
+            [ "$DET_DEV" != "none" ] && DET_DRV="$(basename "$(readlink -f "/sys/class/drm/${DET_DEV##*/}/device/driver" 2>/dev/null)" 2>/dev/null || echo "unknown")"
+            echo "DRM Device : $DET_DEV ($DET_DRV)"
+            echo "Sommelier  : $(command -v sommelier || echo "MISSING")"
+            echo "bwrap suid : $(stat -c '%A %n' /usr/bin/bwrap 2>/dev/null || echo "MISSING")"
+            echo "RuntimeDir : $XDG_RUNTIME_DIR"
+            exit 0
+            ;;
+        -h|--help)
+            echo "Usage: super [-w|--wayland] [--gpu /dev/dri/renderDXXX] [--sw] [--info] <command> [args...]"
+            exit 0
+            ;;
+        --) shift; break ;;
+        *)  break ;;
+    esac
+done
+
+[ $# -gt 0 ] || { echo "Usage: super [options] <command> [args...]"; exit 1; }
+
+if [ "$MODE" = "wayland" ] || ! command -v sommelier >/dev/null 2>&1; then
+    export GDK_BACKEND=wayland
+    export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+    export QT_QPA_PLATFORM=wayland
+    [ -S "/run/user/1000/bus" ] && exec "$@" || exec dbus-run-session -- "$@"
+fi
+
+# Steam flags: disable CEF sandbox & GPU webview compositing on Intel iGPUs
+if [[ "${1,,}" == *"steam"* ]]; then
+    EXTRA_STEAM=()
+    case " $* " in *" -no-cef-sandbox "*) ;; *) EXTRA_STEAM+=(-no-cef-sandbox) ;; esac
+    case " $* " in *" -cef-disable-gpu "*) ;; *) EXTRA_STEAM+=(-cef-disable-gpu) ;; esac
+    set -- "$1" "${EXTRA_STEAM[@]}" "${@:2}"
+fi
+
+[ -n "$DRM_DEV" ] || DRM_DEV="$(pick_drm_device || true)"
+
+if [ ! -d /tmp/.X11-unix ]; then
+    sudo mkdir -p /tmp/.X11-unix
+    sudo chown root:root /tmp/.X11-unix
+    sudo chmod 1777 /tmp/.X11-unix
+fi
+
+DISP_NUM=0
+while [ -e "/tmp/.X${DISP_NUM}-lock" ] || [ -S "/tmp/.X11-unix/X${DISP_NUM}" ]; do
+    DISP_NUM=$((DISP_NUM + 1))
+done
+
+SOM_ARGS=(
+    -X
+    --x-display=":$DISP_NUM"
+    --noop-driver
+    --display=wayland-0
+)
+[ "$USE_SW" -eq 0 ] && SOM_ARGS+=(--glamor)
+[ -n "$DRM_DEV" ] && SOM_ARGS+=(--force-drm-device="$DRM_DEV")
+
+exec sommelier "${SOM_ARGS[@]}" -- env -u WAYLAND_DISPLAY GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb "$@"

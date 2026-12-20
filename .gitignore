@@ -1,0 +1,8 @@
+dist/
+*.bin
+*.iso
+*.tar.gz
+*.sha256
+*.mp4
+assets/bootx64.efi
+*:Zone.Identifier
