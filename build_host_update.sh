@@ -61,11 +61,10 @@ chmod 0755 "$PKG/debian-tools/super"
 cp "$ASSETS_DIR/update-superos" "$PKG/debian-tools/update-superos"
 chmod 0755 "$PKG/debian-tools/update-superos"
 
-for opt_tool in super-bridge.py superos-fix-bwrap; do
+for opt_tool in super-bridge.py superos-fix-bwrap superos-audio-feeder.py; do
     if [ -f "$ASSETS_DIR/$opt_tool" ]; then
         cp "$ASSETS_DIR/$opt_tool" "$PKG/debian-tools/$opt_tool"
         chmod 0755 "$PKG/debian-tools/$opt_tool"
-        for opt_tool in super-bridge.py superos-fix-bwrap superos-audio-feeder.py; do
     fi
 done
 
