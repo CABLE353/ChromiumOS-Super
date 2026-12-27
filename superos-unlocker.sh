@@ -13,9 +13,6 @@ set -euo pipefail
 # ==============================================================================
 # [U0.0] GUARDRAILS, ARGUMENTS & CLEANUP TRAP
 # ==============================================================================
-# In [U0.0] of superos-unlocker.sh:
-SUPEROS_GITHUB_REPO="${SUPEROS_GITHUB_REPO:-CABLE353/ChromiumOS-Super}"
-SUPEROS_VERSION="$(cat "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "v0.2.0")"
 if [ "$EUID" -ne 0 ]; then
     echo "ERROR: Please run with sudo."
     exit 1
@@ -24,6 +21,8 @@ fi
 TARGET_DEV="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ASSETS_DIR="$SCRIPT_DIR/assets"
+SUPEROS_GITHUB_REPO="${SUPEROS_GITHUB_REPO:-CABLE353/ChromiumOS-Super}"
+SUPEROS_VERSION="$(tr -d '\r\n ' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "v0.2.1")"
 DEFAULT_ROOTFS_URL="${SUPEROS_ROOTFS_URL:-http://192.168.1.156:8080/superos-rootfs.tar.gz}"
 
 if [ -z "$TARGET_DEV" ] || [ ! -b "$TARGET_DEV" ]; then
@@ -52,7 +51,6 @@ cleanup() {
     rmdir "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || true
 }
 trap cleanup EXIT
-
 # ==============================================================================
 # [U1.0] TARGET DISK VERIFICATION & ACTIVE SLOT DETECTION (A vs B)
 # ==============================================================================
@@ -298,7 +296,7 @@ done
 [ "$EUID" -eq 0 ] || { echo "ERROR: Run with sudo: sudo update-superos"; exit 1; }
 [ ! -f /etc/debian_version ] || { echo "ERROR: Type 'exit' to return to ChromeOS Host Shell first."; exit 1; }
 
-CURRENT_VER="$(cat "$VERSION_FILE" 2>/dev/null || echo "none")"
+CURRENT_VER="$(tr -d '\r\n ' < "$VERSION_FILE" 2>/dev/null || echo "none")"
 TARGET_VER="custom"
 ASSET_URL="$CUSTOM_URL"
 
@@ -341,7 +339,7 @@ tar -xzf "$WORK_DIR/update.tar.gz" -C "$WORK_DIR"
 
 PAYLOAD="$WORK_DIR/superos-host-update"
 [ -d "$PAYLOAD" ] || { echo "ERROR: Invalid update archive (missing superos-host-update/ folder)."; exit 1; }
-[ -f "$PAYLOAD/VERSION" ] && TARGET_VER="$(cat "$PAYLOAD/VERSION")"
+[ -f "$PAYLOAD/VERSION" ] && TARGET_VER="$(tr -d '\r\n ' < "$PAYLOAD/VERSION")"
 
 echo "[3/4] Remounting ChromeOS root read-write & updating host configs/tools..."
 mount -o remount,rw /
@@ -391,6 +389,19 @@ chmod 0644 /etc/chrome_dev.conf
 if [ -x "$PAYLOAD/apply-splash.sh" ]; then
     bash "$PAYLOAD/apply-splash.sh" "$PAYLOAD" || true
 fi
+
+echo "$TARGET_VER" > "$VERSION_FILE"
+chmod 0644 "$VERSION_FILE"
+
+echo "[4/4] Syncing and remounting ChromeOS root read-only..."
+sync
+mount -o remount,ro /
+ROOT_RW=false
+
+echo ""
+echo "[+] SuperOS host & external tools updated to $TARGET_VER!"
+echo "    Your Debian rootfs, Steam, and user files were NOT touched."
+echo "    Run 'sudo reboot' to reload updated Upstart services."
 EOF_UPDATE
 
 sed -i "s|__GITHUB_REPO__|${SUPEROS_GITHUB_REPO}|g" "$MNT_ROOT/usr/bin/update-superos"
@@ -505,8 +516,9 @@ script
     fi
 
     if [ -f /run/shill/resolv.conf ]; then
-        ln -sf /proc/self/mounts "$CHROOT/etc/mtab" || true
+        ln -sf /run/shill/resolv.conf "$CHROOT/etc/resolv.conf" || true
     fi
+    ln -sf /proc/self/mounts "$CHROOT/etc/mtab" || true
 
     # --- [U4.3c] Post-/run-Mount Runtime Directories (Must Stay After /run Bind Mount) ---
     mkdir -p "$CHROOT/run/sshd" "$CHROOT/run/samba" "$CHROOT/run/user/1000" "$CHROOT/run/superos-audio"
@@ -533,23 +545,24 @@ script
     fi
 
     # --- [U4.3e] Persistent Session D-Bus & Debian PulseAudio FIFO Daemon ---
- if [ -x "$CHROOT/usr/bin/dbus-daemon" ]; then
-     if ! pgrep -u 1000 -f "dbus-daemon.*user/1000/bus" >/dev/null 2>&1; then
-         rm -f "$CHROOT/run/user/1000/bus"
-         chroot --userspec=1000:1000 "$CHROOT" /usr/bin/dbus-daemon \
-             --session --address="unix:path=/run/user/1000/bus" --fork --nopidfile || true
-     fi
- fi
+    if [ -x "$CHROOT/usr/bin/dbus-daemon" ]; then
+        if ! pgrep -u 1000 -f "dbus-daemon.*user/1000/bus" >/dev/null 2>&1; then
+            rm -f "$CHROOT/run/user/1000/bus"
+            chroot --userspec=1000:1000 "$CHROOT" /usr/bin/dbus-daemon \
+                --session --address="unix:path=/run/user/1000/bus" --fork --nopidfile || true
+        fi
+    fi
 
- if [ -x "$CHROOT/usr/bin/pulseaudio" ] && [ -f "$CHROOT/etc/pulse/superos.pa" ]; then
-     rm -f "$CHROOT/run/superos-audio/playback.pcm" "$CHROOT/run/superos-audio/pulse.sock"
-     chroot --userspec=1000:1000 "$CHROOT" /usr/bin/env HOME=/home/chronos XDG_RUNTIME_DIR=/run/user/1000 \
-         /usr/bin/pulseaudio -n -F /etc/pulse/superos.pa --daemonize=yes --exit-idle-time=-1 --disallow-exit || true
-     mkdir -p "$CHROOT/run/user/1000/pulse"
-     chown 1000:1000 "$CHROOT/run/user/1000/pulse"
-     ln -sf /run/superos-audio/pulse.sock "$CHROOT/run/user/1000/pulse/native"
-     echo "[U4.3e] Debian PulseAudio FIFO bridge started at /run/superos-audio/"
- fi
+    if [ -x "$CHROOT/usr/bin/pulseaudio" ] && [ -f "$CHROOT/etc/pulse/superos.pa" ]; then
+        rm -f "$CHROOT/run/superos-audio/playback.pcm" "$CHROOT/run/superos-audio/pulse.sock"
+        chroot --userspec=1000:1000 "$CHROOT" /usr/bin/env HOME=/home/chronos XDG_RUNTIME_DIR=/run/user/1000 \
+            /usr/bin/pulseaudio -n -F /etc/pulse/superos.pa --daemonize=yes --exit-idle-time=-1 --disallow-exit || true
+        mkdir -p "$CHROOT/run/user/1000/pulse"
+        chown 1000:1000 "$CHROOT/run/user/1000/pulse"
+        ln -sf /run/superos-audio/pulse.sock "$CHROOT/run/user/1000/pulse/native"
+        echo "[U4.3e] Debian PulseAudio FIFO bridge started at /run/superos-audio/"
+    fi
+
     # --- [U4.3f] Localhost SSH Bridge (127.0.0.1:2222) ---
     if [ -x "$CHROOT/usr/sbin/sshd" ]; then
         SHADOW_PW=$(awk -F: '$1=="chronos"{print $2}' "$CHROOT/etc/shadow" 2>/dev/null || true)
@@ -654,7 +667,11 @@ script
     done
 end script
 EOF_AUDIO
-cat << 'EOF_FILES' > /etc/init/superos-files.conf
+chmod 0644 "$MNT_ROOT/etc/init/superos-audio.conf"
+
+# --- [U4.6] /etc/init/superos-files.conf (Native ChromeOS MyFiles Bind Mount) ---
+echo "[U4.6] Writing /etc/init/superos-files.conf..."
+cat << 'EOF_FILES' > "$MNT_ROOT/etc/init/superos-files.conf"
 description "SuperOS Native ChromeOS MyFiles Bind Mount"
 start on start-user-session
 stop on stopping-user-session
@@ -678,8 +695,14 @@ post-stop script
     mountpoint -q "$TARGET" && umount -l "$TARGET" || true
 end script
 EOF_FILES
-chmod 0644 /etc/init/superos-files.conf
-chmod 0644 "$MNT_ROOT/etc/init/superos-audio.conf"
+chmod 0644 "$MNT_ROOT/etc/init/superos-files.conf"
+
+# --- [U4.7] ChromeOS Compositor Hardware-Overlay Fix ---
+echo "[U4.7] Applying --enable-hardware-overlays= to /etc/chrome_dev.conf..."
+touch "$MNT_ROOT/etc/chrome_dev.conf"
+grep -qxF -- "--enable-hardware-overlays=" "$MNT_ROOT/etc/chrome_dev.conf" || \
+    printf '\n--enable-hardware-overlays=\n' >> "$MNT_ROOT/etc/chrome_dev.conf"
+chmod 0644 "$MNT_ROOT/etc/chrome_dev.conf"
 
 # ==============================================================================
 # [U5.0] EFI BOOTLOADER PATCHING (REVERSIBLE BACKUP + GRUB + CROS_DEBUG)
