@@ -1,0 +1,45 @@
+name: Build & Publish SuperOS Host OTA
+
+on:
+  push:
+    branches: [ main ]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ota:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Normalize line endings & build OTA tarball
+        run: |
+          sed -i 's/\r$//' *.sh assets/* 2>/dev/null || true
+          chmod +x build_host_update.sh superos-unlocker.sh
+          ./build_host_update.sh
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$(tr -d '\r\n ' < VERSION)"
+          [ -n "$TAG" ] || TAG="v0.2.1"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              dist/superos-host-update.tar.gz \
+              dist/superos-host-update.tar.gz.sha256 \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/superos-host-update.tar.gz \
+              dist/superos-host-update.tar.gz.sha256 \
+              --title "ChromiumOS Super $TAG" \
+              --notes "Automated host OTA build from commit ${GITHUB_SHA::7}."
+          fi
