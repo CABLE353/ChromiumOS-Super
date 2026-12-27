@@ -1,4 +1,3 @@
-sudo tee /usr/local/bin/superos-audio-feeder.py > /dev/null << 'EOF'
 #!/usr/bin/env python3
 """Non-blocking, on-demand PulseAudio-to-CRAS FIFO bridge for ChromiumOS Super."""
 
@@ -198,5 +197,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-EOF
-sudo chmod 0755 /usr/local/bin/superos-audio-feeder.py
