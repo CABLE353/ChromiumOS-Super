@@ -370,32 +370,27 @@ ln -sf /usr/bin/install-superos /usr/bin/superos-install
 
 # 4. External wrapper tools inside Debian ONLY (Debian OS & /home/chronos untouched)
 if [ -d "$CHROOT/usr/local/bin" ]; then
-    for tool in super super-bridge.py update-superos; do
+    for tool in super super-bridge.py update-superos superos-fix-bwrap; do
         if [ -f "$PAYLOAD/debian-tools/$tool" ]; then
             cp -f "$PAYLOAD/debian-tools/$tool" "$CHROOT/usr/local/bin/$tool"
             chmod 0755 "$CHROOT/usr/local/bin/$tool"
         fi
     done
-    [ -x "$CHROOT/usr/bin/bwrap" ] && chmod u+s "$CHROOT/usr/bin/bwrap" || true
+    if [ -x "$CHROOT/usr/bin/bwrap" ] && ! grep -aq "setuid use of bubblewrap is not supported" "$CHROOT/usr/bin/bwrap" 2>/dev/null; then
+        chmod u+s "$CHROOT/usr/bin/bwrap" || true
+    fi
 fi
 
-# 5. Optional boot splash update
+# 5. ChromeOS compositor hardware-overlay fix (prevents focus-loss flickering on Intel iGPUs)
+touch /etc/chrome_dev.conf
+grep -qxF -- "--enable-hardware-overlays=" /etc/chrome_dev.conf || \
+    printf '\n--enable-hardware-overlays=\n' >> /etc/chrome_dev.conf
+chmod 0644 /etc/chrome_dev.conf
+
+# 6. Optional boot splash update
 if [ -x "$PAYLOAD/apply-splash.sh" ]; then
     bash "$PAYLOAD/apply-splash.sh" "$PAYLOAD" || true
 fi
-
-echo "$TARGET_VER" > "$VERSION_FILE"
-chmod 0644 "$VERSION_FILE"
-
-echo "[4/4] Syncing and remounting ChromeOS root read-only..."
-sync
-mount -o remount,ro /
-ROOT_RW=false
-
-echo ""
-echo "[+] SuperOS host & external tools updated to $TARGET_VER!"
-echo "    Your Debian rootfs, Steam, and user files were NOT touched."
-echo "    Run 'sudo reboot' to reload updated Upstart services."
 EOF_UPDATE
 
 sed -i "s|__GITHUB_REPO__|${SUPEROS_GITHUB_REPO}|g" "$MNT_ROOT/usr/bin/update-superos"
