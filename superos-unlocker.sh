@@ -505,7 +505,7 @@ script
     fi
 
     if [ -f /run/shill/resolv.conf ]; then
-        ln -sf /run/shill/resolv.conf "$CHROOT/etc/resolv.conf" || true
+        ln -sf /proc/self/mounts "$CHROOT/etc/mtab" || true
     fi
 
     # --- [U4.3c] Post-/run-Mount Runtime Directories (Must Stay After /run Bind Mount) ---
@@ -533,18 +533,23 @@ script
     fi
 
     # --- [U4.3e] Persistent Session D-Bus & Debian PulseAudio FIFO Daemon ---
-    if [ -x "$CHROOT/usr/bin/dbus-daemon" ] && [ ! -S "$CHROOT/run/user/1000/bus" ]; then
-        chroot --userspec=1000:1000 "$CHROOT" /usr/bin/dbus-daemon \
-            --session --address="unix:path=/run/user/1000/bus" --fork --nopidfile || true
-    fi
+ if [ -x "$CHROOT/usr/bin/dbus-daemon" ]; then
+     if ! pgrep -u 1000 -f "dbus-daemon.*user/1000/bus" >/dev/null 2>&1; then
+         rm -f "$CHROOT/run/user/1000/bus"
+         chroot --userspec=1000:1000 "$CHROOT" /usr/bin/dbus-daemon \
+             --session --address="unix:path=/run/user/1000/bus" --fork --nopidfile || true
+     fi
+ fi
 
-    if [ -x "$CHROOT/usr/bin/pulseaudio" ] && [ -f "$CHROOT/etc/pulse/superos.pa" ]; then
-        rm -f "$CHROOT/run/superos-audio/playback.pcm" "$CHROOT/run/superos-audio/pulse.sock"
-        chroot --userspec=1000:1000 "$CHROOT" /usr/bin/env HOME=/home/chronos XDG_RUNTIME_DIR=/run/user/1000 \
-            /usr/bin/pulseaudio -n -F /etc/pulse/superos.pa --daemonize=yes --exit-idle-time=-1 --disallow-exit || true
-        echo "[U4.3e] Debian PulseAudio FIFO bridge started at /run/superos-audio/"
-    fi
-
+ if [ -x "$CHROOT/usr/bin/pulseaudio" ] && [ -f "$CHROOT/etc/pulse/superos.pa" ]; then
+     rm -f "$CHROOT/run/superos-audio/playback.pcm" "$CHROOT/run/superos-audio/pulse.sock"
+     chroot --userspec=1000:1000 "$CHROOT" /usr/bin/env HOME=/home/chronos XDG_RUNTIME_DIR=/run/user/1000 \
+         /usr/bin/pulseaudio -n -F /etc/pulse/superos.pa --daemonize=yes --exit-idle-time=-1 --disallow-exit || true
+     mkdir -p "$CHROOT/run/user/1000/pulse"
+     chown 1000:1000 "$CHROOT/run/user/1000/pulse"
+     ln -sf /run/superos-audio/pulse.sock "$CHROOT/run/user/1000/pulse/native"
+     echo "[U4.3e] Debian PulseAudio FIFO bridge started at /run/superos-audio/"
+ fi
     # --- [U4.3f] Localhost SSH Bridge (127.0.0.1:2222) ---
     if [ -x "$CHROOT/usr/sbin/sshd" ]; then
         SHADOW_PW=$(awk -F: '$1=="chronos"{print $2}' "$CHROOT/etc/shadow" 2>/dev/null || true)
@@ -649,6 +654,31 @@ script
     done
 end script
 EOF_AUDIO
+cat << 'EOF_FILES' > /etc/init/superos-files.conf
+description "SuperOS Native ChromeOS MyFiles Bind Mount"
+start on start-user-session
+stop on stopping-user-session
+
+pre-start script
+    CHROOT="/usr/local/super_os"
+    TARGET="$CHROOT/home/chronos/MyFiles"
+    for _ in 1 2 3 4 5; do
+        [ -d /home/chronos/user/MyFiles ] && break
+        sleep 1
+    done
+    [ -d /home/chronos/user/MyFiles ] && [ -d "$CHROOT/home/chronos" ] || exit 0
+    REAL_MYFILES="$(readlink -f /home/chronos/user/MyFiles 2>/dev/null || echo /home/chronos/user/MyFiles)"
+    mkdir -p "$TARGET"
+    chown 1000:1000 "$TARGET"
+    mountpoint -q "$TARGET" || mount --rbind "$REAL_MYFILES" "$TARGET"
+end script
+
+post-stop script
+    TARGET="/usr/local/super_os/home/chronos/MyFiles"
+    mountpoint -q "$TARGET" && umount -l "$TARGET" || true
+end script
+EOF_FILES
+chmod 0644 /etc/init/superos-files.conf
 chmod 0644 "$MNT_ROOT/etc/init/superos-audio.conf"
 
 # ==============================================================================
