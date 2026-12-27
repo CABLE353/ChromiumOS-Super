@@ -65,6 +65,7 @@ for opt_tool in super-bridge.py superos-fix-bwrap; do
     if [ -f "$ASSETS_DIR/$opt_tool" ]; then
         cp "$ASSETS_DIR/$opt_tool" "$PKG/debian-tools/$opt_tool"
         chmod 0755 "$PKG/debian-tools/$opt_tool"
+        for opt_tool in super-bridge.py superos-fix-bwrap superos-audio-feeder.py; do
     fi
 done
 
