@@ -3,7 +3,6 @@
 
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/run/superos-audio/pulse.sock}"
-export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=/run/user/1000/bus}"
 
 [ -S "$XDG_RUNTIME_DIR/wayland-0" ] || [ -L "$XDG_RUNTIME_DIR/wayland-0" ] || export XDG_RUNTIME_DIR="/run/chrome"
 
@@ -36,6 +35,55 @@ pick_drm_device() {
     return 1
 }
 
+ensure_pulseaudio() {
+    [ -f /etc/pulse/superos.pa ] && command -v pulseaudio >/dev/null 2>&1 || return 0
+    local uid
+    uid="$(id -u)"
+
+    if [ ! -d /run/superos-audio ] && sudo -n true 2>/dev/null; then
+        sudo mkdir -p /run/superos-audio
+        sudo chown "${uid}:$(id -g)" /run/superos-audio
+        sudo chmod 0755 /run/superos-audio
+    fi
+
+    if ! pgrep -u "$uid" -x pulseaudio >/dev/null 2>&1 || [ ! -S /run/superos-audio/pulse.sock ]; then
+        rm -f /run/superos-audio/pulse.sock 2>/dev/null || true
+        pulseaudio -n -F /etc/pulse/superos.pa --daemonize=yes --exit-idle-time=-1 --disallow-exit >/dev/null 2>&1 || true
+    fi
+
+    if [ -S /run/superos-audio/pulse.sock ] && [ -d "/run/user/${uid}" ] && [ -w "/run/user/${uid}" ]; then
+        mkdir -p "/run/user/${uid}/pulse" 2>/dev/null || true
+        ln -sf /run/superos-audio/pulse.sock "/run/user/${uid}/pulse/native" 2>/dev/null || true
+    fi
+}
+
+ensure_dbus() {
+    local uid bus_sock
+    uid="$(id -u)"
+    bus_sock="/run/user/${uid}/bus"
+
+    # Respect an existing custom session bus (e.g. caller used dbus-run-session)
+    if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ "$DBUS_SESSION_BUS_ADDRESS" != "unix:path=${bus_sock}" ]; then
+        return 0
+    fi
+
+    if [ -S "$bus_sock" ] && pgrep -u "$uid" -f "dbus-daemon.*${bus_sock}" >/dev/null 2>&1; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=${bus_sock}"
+        return 0
+    fi
+
+    unset DBUS_SESSION_BUS_ADDRESS
+    if [ -d "/run/user/${uid}" ] && [ -w "/run/user/${uid}" ] && command -v dbus-daemon >/dev/null 2>&1; then
+        rm -f "$bus_sock" 2>/dev/null || true
+        if dbus-daemon --session --address="unix:path=${bus_sock}" --fork --nopidfile >/dev/null 2>&1; then
+            export DBUS_SESSION_BUS_ADDRESS="unix:path=${bus_sock}"
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
 MODE="x11"
 USE_SW="${SUPER_SW:-0}"
 DRM_DEV=""
@@ -49,9 +97,14 @@ while [ $# -gt 0 ]; do
             DET_DEV="$(pick_drm_device || echo "none")"
             DET_DRV="none"
             [ "$DET_DEV" != "none" ] && DET_DRV="$(basename "$(readlink -f "/sys/class/drm/${DET_DEV##*/}/device/driver" 2>/dev/null)" 2>/dev/null || echo "unknown")"
+            PA_STATE="$(pgrep -u "$(id -u)" -x pulseaudio >/dev/null 2>&1 && [ -S /run/superos-audio/pulse.sock ] && echo "OK" || echo "DOWN (auto-restarts on launch)")"
+            DBUS_STATE="$(pgrep -u "$(id -u)" -f "dbus-daemon.*user/$(id -u)/bus" >/dev/null 2>&1 && [ -S "/run/user/$(id -u)/bus" ] && echo "OK" || echo "DOWN (auto-restarts on launch)")"
+            BWRAP_TEST="$(/usr/bin/bwrap --ro-bind / / /bin/true >/dev/null 2>&1 && echo "OK" || echo "NEEDS FIX (run superos-fix-bwrap)")"
             echo "DRM Device : $DET_DEV ($DET_DRV)"
             echo "Sommelier  : $(command -v sommelier || echo "MISSING")"
-            echo "bwrap suid : $(stat -c '%A %n' /usr/bin/bwrap 2>/dev/null || echo "MISSING")"
+            echo "bwrap      : $(stat -c '%A %n' /usr/bin/bwrap 2>/dev/null || echo "MISSING") [$BWRAP_TEST]"
+            echo "PulseAudio : $PA_STATE"
+            echo "SessionBus : $DBUS_STATE"
             echo "RuntimeDir : $XDG_RUNTIME_DIR"
             exit 0
             ;;
@@ -66,18 +119,40 @@ done
 
 [ $# -gt 0 ] || { echo "Usage: super [options] <command> [args...]"; exit 1; }
 
+ensure_pulseaudio
+ensure_dbus || true
+
 if [ "$MODE" = "wayland" ] || ! command -v sommelier >/dev/null 2>&1; then
     export GDK_BACKEND=wayland
     export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
     export QT_QPA_PLATFORM=wayland
-    [ -S "/run/user/1000/bus" ] && exec "$@" || exec dbus-run-session -- "$@"
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+        exec dbus-run-session -- "$@"
+    fi
+    exec "$@"
 fi
 
-# Steam flags: disable CEF sandbox & GPU webview compositing on Intel iGPUs
+# Steam safeguards: verify bwrap, disable heavy CEF GPU/sandbox, lower priority, and use -silent for direct game launches
+IS_STEAM=0
 if [[ "${1,,}" == *"steam"* ]]; then
+    IS_STEAM=1
+    if ! /usr/bin/bwrap --ro-bind / / /bin/true >/dev/null 2>&1; then
+        if command -v superos-fix-bwrap >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+            echo "[super] Repairing bubblewrap for SteamRT3..." >&2
+            superos-fix-bwrap >&2 || true
+        else
+            echo "[super] WARNING: /usr/bin/bwrap sandbox check failed. Run: superos-fix-bwrap" >&2
+        fi
+    fi
+
     EXTRA_STEAM=()
     case " $* " in *" -no-cef-sandbox "*) ;; *) EXTRA_STEAM+=(-no-cef-sandbox) ;; esac
     case " $* " in *" -cef-disable-gpu "*) ;; *) EXTRA_STEAM+=(-cef-disable-gpu) ;; esac
+    case " $* " in
+        *" steam://rungameid/"*|*" -applaunch "*)
+            case " $* " in *" -silent "*) ;; *) EXTRA_STEAM+=(-silent) ;; esac
+            ;;
+    esac
     set -- "$1" "${EXTRA_STEAM[@]}" "${@:2}"
 fi
 
@@ -103,4 +178,10 @@ SOM_ARGS=(
 [ "$USE_SW" -eq 0 ] && SOM_ARGS+=(--glamor)
 [ -n "$DRM_DEV" ] && SOM_ARGS+=(--force-drm-device="$DRM_DEV")
 
-exec sommelier "${SOM_ARGS[@]}" -- env -u WAYLAND_DISPLAY GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb "$@"
+RUN_PREFIX=()
+[ "$IS_STEAM" -eq 1 ] && RUN_PREFIX+=(nice -n 10)
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    RUN_PREFIX=(dbus-run-session -- "${RUN_PREFIX[@]}")
+fi
+
+exec "${RUN_PREFIX[@]}" sommelier "${SOM_ARGS[@]}" -- env -u WAYLAND_DISPLAY GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb "$@"
