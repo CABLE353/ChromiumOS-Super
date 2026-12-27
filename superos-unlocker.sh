@@ -368,7 +368,7 @@ ln -sf /usr/bin/install-superos /usr/bin/superos-install
 
 # 4. External wrapper tools inside Debian ONLY (Debian OS & /home/chronos untouched)
 if [ -d "$CHROOT/usr/local/bin" ]; then
-    for tool in super super-bridge.py update-superos superos-fix-bwrap; do
+    for tool in super super-bridge.py update-superos superos-fix-bwrap superos-audio-feeder.py; do
         if [ -f "$PAYLOAD/debian-tools/$tool" ]; then
             cp -f "$PAYLOAD/debian-tools/$tool" "$CHROOT/usr/local/bin/$tool"
             chmod 0755 "$CHROOT/usr/local/bin/$tool"
@@ -644,10 +644,10 @@ end script
 EOF_API
 chmod 0644 "$MNT_ROOT/etc/init/superos-api.conf"
 
-# --- [U4.5] /etc/init/superos-audio.conf (Host CRAS FIFO Playback Feeder) ---
+# --- [U4.5] /etc/init/superos-audio.conf (Non-Blocking On-Demand PulseAudio-to-CRAS Bridge) ---
 echo "[U4.5] Writing /etc/init/superos-audio.conf..."
 cat << 'EOF_AUDIO' > "$MNT_ROOT/etc/init/superos-audio.conf"
-description "SuperOS PulseAudio-to-CRAS Audio Bridge"
+description "SuperOS Non-Blocking On-Demand PulseAudio-to-CRAS Audio Bridge"
 start on stopped superos-core
 respawn
 pre-start script
@@ -655,16 +655,41 @@ pre-start script
     [ -x /usr/local/super_os/bin/bash ] || { stop; exit 0; }
 end script
 script
-    FIFO="/run/superos-audio/playback.pcm"
+    CHROOT="/usr/local/super_os"
+    PA_FIFO="/run/superos-audio/playback.pcm"
+    CRAS_FIFO="/run/superos-audio/cras.pcm"
+    FEEDER="/usr/local/bin/superos-audio-feeder.py"
+
     for _ in 1 2 3 4 5 6 7 8 9 10; do
-        [ -p "$FIFO" ] && [ -S /run/cras/.cras_socket ] && break
+        [ -p "$PA_FIFO" ] && [ -S /run/cras/.cras_socket ] && break
         sleep 1
     done
-    [ -p "$FIFO" ] || exit 0
-    while [ -p "$FIFO" ]; do
-        /usr/bin/cras_test_client --playback_file "$FIFO" --rate 48000 --num_channels 2 >/dev/null 2>&1 || true
-        sleep 2
-    done
+    [ -p "$PA_FIFO" ] || exit 0
+
+    if [ -x "$CHROOT$FEEDER" ] && [ -x "$CHROOT/usr/bin/python3" ]; then
+        rm -f "$CRAS_FIFO"
+        mkfifo "$CRAS_FIFO"
+        chown 1000:1000 "$CRAS_FIFO"
+        chmod 0666 "$CRAS_FIFO"
+
+        chroot --userspec=1000:1000 "$CHROOT" /usr/bin/python3 "$FEEDER" "$PA_FIFO" "$CRAS_FIFO" &
+        FEEDER_PID=$!
+        trap 'kill "$FEEDER_PID" 2>/dev/null || true; rm -f "$CRAS_FIFO"' EXIT TERM INT
+
+        while [ -p "$CRAS_FIFO" ]; do
+            /usr/bin/cras_test_client --playback_file - --rate 48000 --num_channels 2 --block_size 2048 < "$CRAS_FIFO" >/dev/null 2>&1 || true
+            sleep 0.05
+        done
+    else
+        while [ -p "$PA_FIFO" ]; do
+            /usr/bin/cras_test_client --playback_file "$PA_FIFO" --rate 48000 --num_channels 2 --block_size 2048 >/dev/null 2>&1 || true
+            sleep 2
+        done
+    fi
+end script
+post-stop script
+    pkill -f "superos-audio-feeder.py" 2>/dev/null || true
+    rm -f /run/superos-audio/cras.pcm
 end script
 EOF_AUDIO
 chmod 0644 "$MNT_ROOT/etc/init/superos-audio.conf"
