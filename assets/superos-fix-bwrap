@@ -1,0 +1,33 @@
+#!/bin/bash
+# ChromiumOS Super - Build & lock setuid bubblewrap 0.11.0 for SteamRT3 / Proton
+set -euo pipefail
+
+if [ -x /usr/bin/bwrap ] && /usr/bin/bwrap --ro-bind / / /bin/true >/dev/null 2>&1; then
+    echo "[+] /usr/bin/bwrap is already working ($(/usr/bin/bwrap --version))."
+    exit 0
+fi
+
+echo "[*] Installing build dependencies..."
+sudo apt-get update -qq
+sudo apt-get install -y gcc meson ninja-build pkg-config libcap-dev curl
+
+WORK_DIR="$(mktemp -d /tmp/bwrap-build.XXXXXX)"
+trap 'rm -rf "$WORK_DIR"' EXIT
+
+echo "[*] Downloading and compiling bubblewrap 0.11.0 (setuid-enabled)..."
+curl -fL "https://github.com/containers/bubblewrap/archive/refs/tags/v0.11.0.tar.gz" | tar -xz -C "$WORK_DIR"
+SRC_DIR="$WORK_DIR/bubblewrap-0.11.0"
+
+OPT="$(grep -oE "option\('[^']*userns[^']*'" "$SRC_DIR/meson_options.txt" "$SRC_DIR/meson.options" 2>/dev/null | head -n1 | cut -d"'" -f2 || true)"
+MESON_ARGS=(-Dselinux=disabled -Dman=disabled -Dtests=false -Dbash_completion=disabled -Dzsh_completion=disabled)
+[ -n "$OPT" ] && MESON_ARGS+=("-D${OPT}=false")
+
+meson setup "$SRC_DIR/build" "$SRC_DIR" "${MESON_ARGS[@]}"
+ninja -C "$SRC_DIR/build" bwrap
+
+[ -e /usr/bin/bwrap.debian ] || sudo dpkg-divert --local --rename --divert /usr/bin/bwrap.debian --add /usr/bin/bwrap
+sudo install -o root -g root -m 4755 "$SRC_DIR/build/bwrap" /usr/bin/bwrap
+sudo ln -sf /proc/self/mounts /etc/mtab
+
+/usr/bin/bwrap --ro-bind / / /bin/true
+echo "[+] Installed and locked setuid $(/usr/bin/bwrap --version) at /usr/bin/bwrap."
