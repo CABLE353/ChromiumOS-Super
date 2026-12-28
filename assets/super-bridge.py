@@ -16,6 +16,7 @@ import struct
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
@@ -33,9 +34,8 @@ ICON_CACHE_DIR = os.path.join(CONFIG_DIR, "icon_cache")
 os.makedirs(ICON_CACHE_DIR, exist_ok=True)
 
 STORE_NAME = "ChromiumOS Super Store"
-USER_AGENT = "ChromiumOS-Super-Store/0.2.5"
+USER_AGENT = "ChromiumOS-Super-Store/0.2.8.2"
 
-# Curated catalog (flathub_id speeds up real icon & screenshot fetching for uninstalled apps)
 CURATED_APPS = [
     {"name": "steam-installer", "bin": "steam", "title": "Steam", "cat": "Games", "flathub_id": "com.valvesoftware.Steam", "color": "#1B2838", "desc": "PC gaming client with Proton compatibility for Windows games."},
     {"name": "vlc", "bin": "vlc", "title": "VLC Media Player", "cat": "Media", "flathub_id": "org.videolan.VLC", "color": "#EF6C00", "desc": "Plays local video, audio, DVDs, and network streams with minimal overhead."},
@@ -347,7 +347,7 @@ def _index_local_icons(force=False):
         "/home/chronos/.steam/debian-installation/deb-installer/steam-launcher/icons",
         "/home/chronos/.local/share/Steam/public",
     ]
-    best = {}  # key -> (score, ext_rank, full_path)
+    best = {}
 
     def add_candidate(key, path, ext):
         k = key.lower().strip()
@@ -366,7 +366,6 @@ def _index_local_icons(force=False):
             continue
         for dirpath, dirnames, filenames in os.walk(root):
             dl = dirpath.lower()
-            # Keep crawl fast: skip non-app icon categories inside themes
             if "/icons/" in dl and not any(tag in dl for tag in ("swcatalog", "app-info", "steam-launcher")):
                 dirnames[:] = [d for d in dirnames if d.lower() not in ("actions", "animations", "devices", "emblems", "emotes", "mimetypes", "places", "status", "panel", "symbolic", "cursors", "stock")]
             for fn in filenames:
@@ -378,7 +377,6 @@ def _index_local_icons(force=False):
                     continue
                 full = os.path.join(dirpath, fn)
                 add_candidate(stem, full, ext)
-                # Also index reverse-DNS AppStream/Flatpak tail (e.g. org.videolan.VLC -> vlc)
                 if stem.count(".") >= 2:
                     add_candidate(stem.rsplit(".", 1)[-1], full, ext)
 
@@ -449,7 +447,6 @@ def _download_icon_url(url):
     if not url or not url.startswith("http"):
         return None, None, None
     candidates = [url]
-    # Work around Flathub CDN 128x128@2 occasional 404s
     if "/128x128@2/" in url:
         candidates.append(url.replace("/128x128@2/", "/128x128/"))
         candidates.append(url.replace("/128x128@2/", "/64x64/"))
@@ -488,7 +485,6 @@ def _flathub_search_best(query):
             tail = aid.rsplit(".", 1)[-1] if "." in aid else aid
             if q_clean and (tail == q_clean or name == q_clean or q == name):
                 return h
-        # Loose match on first hit only if it clearly matches query token
         h0 = hits[0]
         if q_clean and (q_clean in str(h0.get("name", "")).lower() or q_clean in str(h0.get("app_id", "")).lower()):
             return h0
@@ -536,7 +532,6 @@ def fetch_remote_icon(cache_key, query_name, flathub_id=""):
 
 def get_app_icon_bytes(app, force_png=False):
     if app:
-        # 1. Local disk / theme / AppStream cache
         candidates = [app.get("icon_name", ""), app.get("id", ""), os.path.basename(app.get("binary", ""))]
         for cname in candidates:
             path = find_icon_path(cname)
@@ -555,7 +550,6 @@ def get_app_icon_bytes(app, force_png=False):
                 except Exception:
                     pass
 
-        # 2. Remote Flathub fallback (fixes missing Steam/third-party local icons)
         bin_name = os.path.basename(app.get("binary", "")).lower()
         cur = CURATED_BY_BIN.get(bin_name) or CURATED_BY_NAME.get(app["id"].lower())
         fh_id = cur.get("flathub_id", "") if cur else ""
@@ -580,7 +574,6 @@ def get_pkg_icon_bytes(pkg_name):
     fh_id = cur.get("flathub_id", "") if cur else ""
     base_name = re.sub(r"(\-installer|\-esr|\-bin|\-gtk|\-qt)$", "", pkg)
 
-    # 1. Check installed app match or local icon/AppStream cache first
     for cname in (pkg, base_name, cur.get("bin", "") if cur else ""):
         path = find_icon_path(cname)
         if path and not path.endswith(".xpm"):
@@ -592,12 +585,10 @@ def get_pkg_icon_bytes(pkg_name):
             except Exception:
                 pass
 
-    # 2. Fetch real icon from Flathub API & cache locally
     raw, mime = fetch_remote_icon(f"pkg_{pkg}", title if cur else base_name, fh_id)
     if raw and mime:
         return raw, mime
 
-    # 3. Clean crisp SVG monogram fallback
     return make_monogram_svg(title, cur.get("color") if cur else None), "image/svg+xml"
 
 
@@ -610,7 +601,6 @@ def get_pkg_screenshots(pkg_name):
             return cached[1]
 
     shots = []
-    # 1. screenshots.debian.net API
     try:
         raw = _http_get(f"https://screenshots.debian.net/json/package/{urllib.parse.quote(pkg)}", timeout=3.5)
         data = json.loads(raw.decode("utf-8", errors="ignore"))
@@ -622,7 +612,6 @@ def get_pkg_screenshots(pkg_name):
     except Exception:
         pass
 
-    # 2. Fallback to Flathub appstream screenshots if Debian has none
     if not shots:
         cur = CURATED_BY_NAME.get(pkg)
         fh_id = cur.get("flathub_id", "") if cur else ""
@@ -767,8 +756,9 @@ def queue_apt_task(task_name, pkg, steps, update_if_stale=False):
         install_progress["queued"] = [q["pkg"] for q in apt_queue]
         return True
 
+
 # ==============================================================================
-# HOST OTA UPDATE ENGINE (INVOKES HOST /usr/bin/update-superos WITH LIVE PROGRESS)
+# HOST OTA UPDATE ENGINE (MULTI-PART VERSIONS & API RATE-LIMIT FALLBACK)
 # ==============================================================================
 GITHUB_REPO = "CABLE353/ChromiumOS-Super"
 ota_lock = threading.Lock()
@@ -776,8 +766,8 @@ _ota_check_cache = {"ts": 0.0, "data": None}
 ota_state = {
     "running": False,
     "done": True,
-    "status": "idle",        # idle | running | ok | uptodate | error
-    "stage": 0,              # 0..5 matching [1/5]..[5/5]
+    "status": "idle",
+    "stage": 0,
     "stage_label": "Ready",
     "pct": 0.0,
     "target_ver": "",
@@ -789,6 +779,11 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _CURL_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 _CURL_BAR_RE = re.compile(r"^[#O=\-.\s]*\d+(?:\.\d+)?%$")
 _CURL_SPIN_RE = re.compile(r"^[#O=\-\s]+$")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _get_host_version():
@@ -804,15 +799,43 @@ def _get_host_version():
 
 
 def _ver_tuple(v):
-    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", (v or "").strip())
-    return tuple(int(x) for x in m.groups()) if m else None
+    """Parse arbitrary dot-separated version numbers (e.g. v0.2.8, v0.2.8.1, v0.2.9)."""
+    m = re.match(r"^v?(\d+(?:\.\d+)*)", (v or "").strip())
+    if not m:
+        return None
+    nums = [int(x) for x in m.group(1).split(".")]
+    while len(nums) > 3 and nums[-1] == 0:
+        nums.pop()
+    return tuple(nums)
+
+
+def _fetch_latest_tag_via_redirect():
+    """Zero-API-quota fallback: read latest release tag from GitHub's 302 Location header."""
+    url = f"https://github.com/{GITHUB_REPO}/releases/latest"
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Cache-Control": "no-cache"})
+    loc = ""
+    try:
+        with opener.open(req, timeout=6.0) as resp:
+            loc = resp.headers.get("Location") or resp.geturl() or ""
+    except urllib.error.HTTPError as e:
+        if e.code in (301, 302, 303, 307, 308):
+            loc = e.headers.get("Location") or ""
+        else:
+            raise
+    m = re.search(r"/releases/tag/([^/?#]+)$", loc)
+    if not m:
+        raise ValueError(f"Unexpected redirect target: {loc}")
+    return urllib.parse.unquote(m.group(1)), loc
 
 
 def check_ota_release(force=False):
     now = time.monotonic()
     with ota_lock:
         if not force and _ota_check_cache["data"] and (now - _ota_check_cache["ts"]) < 60.0:
-            return dict(_ota_check_cache["data"])
+            cached = dict(_ota_check_cache["data"])
+            cached["installed"] = _get_host_version()
+            return cached
 
     installed = _get_host_version()
     out = {
@@ -848,15 +871,21 @@ def check_ota_release(force=False):
             if asset.get("name") == "superos-host-update.tar.gz":
                 out["asset_size"] = int(asset.get("size") or 0)
                 break
+    except Exception as api_err:
+        try:
+            latest, loc = _fetch_latest_tag_via_redirect()
+            out["latest"] = latest
+            out["release_url"] = loc
+        except Exception:
+            out["error"] = str(api_err)
 
-        t_inst = _ver_tuple(installed)
-        t_lat = _ver_tuple(latest)
-        if t_inst and t_lat:
-            out["update_available"] = t_lat > t_inst
-        elif latest:
-            out["update_available"] = (installed != latest)
-    except Exception as e:
-        out["error"] = str(e)
+    latest = out["latest"]
+    t_inst = _ver_tuple(installed)
+    t_lat = _ver_tuple(latest)
+    if t_inst and t_lat:
+        out["update_available"] = t_lat > t_inst
+    elif latest:
+        out["update_available"] = (installed != latest)
 
     with ota_lock:
         _ota_check_cache["ts"] = now
@@ -1010,6 +1039,298 @@ def start_ota_update(force=False):
 
 
 # ==============================================================================
+# DESKTOP APP REGISTRY, PACKAGE METADATA & DEBOUNCED LAUNCHER
+# ==============================================================================
+_APP_CACHE = {"ts": 0.0, "apps": [], "by_id": {}}
+_LAUNCH_LOCK = threading.Lock()
+_LAUNCH_COOLDOWN = {}
+LAUNCH_DEBOUNCE_SEC = 2.5
+
+
+def get_deterministic_port(app_id):
+    return 18001 + (int(hashlib.md5(app_id.encode()).hexdigest()[:8], 16) % 999)
+
+
+def _strip_field_codes(tokens):
+    cleaned = []
+    for tok in tokens:
+        if tok in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"):
+            continue
+        cleaned.append(tok.replace("%U", "").replace("%u", "").replace("%F", "").replace("%f", ""))
+    return [t for t in cleaned if t]
+
+
+def _classify_category(cats_raw):
+    c = cats_raw.lower()
+    if "game" in c:
+        return "Games"
+    if any(k in c for k in ("audiovideo", "audio", "video", "music", "player")):
+        return "Media"
+    if any(k in c for k in ("network", "webbrowser", "email", "chat")):
+        return "Internet"
+    if any(k in c for k in ("graphics", "2dgraphics", "3dgraphics", "photography")):
+        return "Graphics"
+    if any(k in c for k in ("office", "spreadsheet", "wordprocessor", "publishing")):
+        return "Office"
+    return "Tools"
+
+
+def parse_desktop_file(filepath):
+    in_entry = False
+    data = {}
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    if line == "[Desktop Entry]":
+                        in_entry = True
+                    elif in_entry:
+                        break
+                    continue
+                if not in_entry or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k not in data:
+                    data[k] = v.strip()
+    except Exception:
+        return None
+
+    if data.get("Type", "Application") != "Application":
+        return None
+    if data.get("NoDisplay", "").lower() == "true" or data.get("Hidden", "").lower() == "true":
+        return None
+    name = data.get("Name", "").strip()
+    exec_raw = data.get("Exec", "").strip()
+    if not name or not exec_raw:
+        return None
+
+    try:
+        tokens = _strip_field_codes(shlex.split(exec_raw))
+    except Exception:
+        tokens = _strip_field_codes(exec_raw.split())
+    if not tokens or tokens[0] == "sommelier-run":
+        return None
+
+    cats_raw = data.get("Categories", "")
+    cats_low = cats_raw.lower()
+    only_show = data.get("OnlyShowIn", "").lower()
+    is_system = (
+        "settings" in cats_low
+        or "desktopsettings" in cats_low
+        or "hardwaresettings" in cats_low
+        or "x-xfce-settingsdialog" in cats_low
+        or data.get("X-XFCE-SettingsDialog", "").lower() == "true"
+        or (bool(only_show) and "xfce" in only_show and not any(k in cats_low for k in ("game", "audiovideo", "network", "graphics", "office", "development")))
+        or name.lower().endswith(" settings")
+        or name.lower() in ("bulk rename", "clipboard manager", "about xfce", "dictionary")
+    )
+
+    base_name = os.path.basename(filepath)
+    app_id = os.path.splitext(base_name)[0].lower()
+    app_id = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in app_id)
+
+    return {
+        "id": app_id,
+        "name": name,
+        "comment": data.get("Comment", data.get("GenericName", "")).strip(),
+        "exec_tokens": tokens,
+        "binary": tokens[0],
+        "path": data.get("Path", "").strip(),
+        "terminal": data.get("Terminal", "").lower() == "true",
+        "icon_name": data.get("Icon", "").strip(),
+        "category": _classify_category(cats_raw),
+        "is_system": is_system,
+        "port": get_deterministic_port(app_id),
+        "desktop_file": filepath,
+    }
+
+
+def get_installed_apps(force=False):
+    now = time.monotonic()
+    if not force and (now - _APP_CACHE["ts"]) < 3.0 and _APP_CACHE["apps"]:
+        return _APP_CACHE["apps"]
+
+    search_globs = [
+        "/usr/share/applications/*.desktop",
+        "/usr/local/share/applications/*.desktop",
+        "/var/lib/flatpak/exports/share/applications/*.desktop",
+        "/home/chronos/.local/share/applications/*.desktop",
+    ]
+    by_id = {}
+    for pattern in search_globs:
+        for path in glob.glob(pattern):
+            entry = parse_desktop_file(path)
+            if entry:
+                by_id[entry["id"]] = entry
+
+    apps = sorted(by_id.values(), key=lambda x: x["name"].lower())
+    _APP_CACHE["ts"] = now
+    _APP_CACHE["apps"] = apps
+    _APP_CACHE["by_id"] = by_id
+    return apps
+
+
+def get_app_by_id(app_id):
+    get_installed_apps()
+    return _APP_CACHE["by_id"].get(app_id)
+
+
+def resolve_debian_package(app):
+    candidates = []
+    if app.get("desktop_file"):
+        candidates.append(app["desktop_file"])
+    binary = app.get("binary", "")
+    resolved = shutil.which(binary) if binary and not binary.startswith("/") else binary
+    if resolved and os.path.exists(resolved):
+        candidates.append(resolved)
+
+    for target in candidates:
+        try:
+            res = subprocess.run(["dpkg", "-S", target], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0 and ":" in res.stdout:
+                return res.stdout.split(":", 1)[0].split(",")[0].strip()
+        except Exception:
+            pass
+    return os.path.basename(binary) or app["id"]
+
+
+def _fmt_bytes(n):
+    try:
+        val = float(n)
+    except Exception:
+        return "—"
+    if val >= 1024 ** 3:
+        return f"{val / (1024 ** 3):.1f} GB"
+    if val >= 1024 ** 2:
+        return f"{val / (1024 ** 2):.1f} MB"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KB"
+    return f"{int(val)} B"
+
+
+def _parse_deb_stanza(text):
+    fields = {}
+    desc_lines = []
+    in_desc = False
+    for raw in text.splitlines():
+        if not raw.strip() and fields:
+            break
+        if in_desc:
+            if raw.startswith(" ") or raw.startswith("\t"):
+                ln = raw.strip()
+                desc_lines.append("" if ln == "." else ln)
+                continue
+            else:
+                in_desc = False
+        if ":" in raw:
+            k, v = raw.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in ("Description", "Description-en"):
+                fields["summary"] = v
+                in_desc = True
+            else:
+                fields[k] = v
+    fields["description"] = "\n".join(desc_lines).strip()
+    return fields
+
+
+def get_package_details(pkg_name="", app_id=""):
+    app = get_app_by_id(app_id) if app_id else None
+    resolved_pkg = pkg_name.strip()
+    if app and not resolved_pkg:
+        resolved_pkg = resolve_debian_package(app)
+
+    meta = {}
+    if resolved_pkg:
+        for cmd in (["apt-cache", "show", "--", resolved_pkg], ["dpkg-query", "-s", "--", resolved_pkg]):
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                if res.returncode == 0 and res.stdout.strip():
+                    meta = _parse_deb_stanza(res.stdout)
+                    if meta.get("Package") or meta.get("Version"):
+                        break
+            except Exception:
+                pass
+
+    cur = CURATED_BY_NAME.get(resolved_pkg.lower()) if resolved_pkg else None
+    dl_bytes = meta.get("Size")
+    inst_kib = meta.get("Installed-Size")
+    size_label = _fmt_bytes(int(dl_bytes)) if (dl_bytes and dl_bytes.isdigit()) else (_fmt_bytes(int(inst_kib) * 1024) if (inst_kib and inst_kib.isdigit()) else "—")
+    installed_size_label = _fmt_bytes(int(inst_kib) * 1024) if (inst_kib and inst_kib.isdigit()) else "—"
+
+    maintainer = meta.get("Maintainer", "")
+    publisher = re.sub(r"<[^>]+>", "", maintainer).strip() or ("Debian Repository" if resolved_pkg else "Local App")
+
+    return {
+        "package": meta.get("Package", resolved_pkg),
+        "title": app["name"] if app else (cur["title"] if cur else resolved_pkg),
+        "version": meta.get("Version", "—"),
+        "arch": meta.get("Architecture", "—"),
+        "section": meta.get("Section", app["category"] if app else (cur["cat"] if cur else "Apps")),
+        "category": app["category"] if app else (cur["cat"] if cur else meta.get("Section", "Tools").capitalize()),
+        "publisher": publisher,
+        "download_size": size_label,
+        "installed_size": installed_size_label,
+        "homepage": meta.get("Homepage", ""),
+        "summary": (app["comment"] if app and app.get("comment") else "") or meta.get("summary") or (cur["desc"] if cur else "Debian software package."),
+        "description": meta.get("description") or (cur["desc"] if cur else ""),
+        "depends": meta.get("Depends", ""),
+        "installed": app is not None,
+        "app_id": app["id"] if app else None,
+        "port": app["port"] if app else None,
+        "exec_cmd": ("super " + " ".join(app["exec_tokens"])) if app else "",
+        "icon_url": f"/api/icon/{urllib.parse.quote(app['id'])}" if app else f"/api/pkg-icon/{urllib.parse.quote(resolved_pkg)}",
+    }
+
+
+def launch_application(app):
+    now = time.monotonic()
+    with _LAUNCH_LOCK:
+        last_ts = _LAUNCH_COOLDOWN.get(app["id"], 0.0)
+        if now - last_ts < LAUNCH_DEBOUNCE_SEC:
+            return True
+        _LAUNCH_COOLDOWN[app["id"]] = now
+
+    tokens = list(app["exec_tokens"])
+    env = os.environ.copy()
+
+    if tokens and os.path.basename(tokens[0]) == "env":
+        idx = 1
+        while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+            k, v = tokens[idx].split("=", 1)
+            env[k] = v
+            idx += 1
+        if idx < len(tokens):
+            tokens = tokens[idx:]
+
+    if app.get("terminal"):
+        term = shutil.which("xfce4-terminal") or shutil.which("x-terminal-emulator") or shutil.which("xterm")
+        if term:
+            tokens = [term, "-e", shlex.join(tokens)]
+
+    if tokens and not tokens[0].startswith("/"):
+        found = shutil.which(tokens[0], path=env.get("PATH"))
+        if found:
+            tokens[0] = found
+
+    cwd = app.get("path") if app.get("path") and os.path.isdir(app["path"]) else "/home/chronos"
+    cmd = ["/usr/local/bin/super", *tokens]
+    try:
+        logf = open("/tmp/super-bridge.log", "a")
+        logf.write(f"[{time.strftime('%H:%M:%S')}] Launch {app['name']}: {shlex.join(cmd)}\n")
+        logf.flush()
+        subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        return True
+    except Exception as e:
+        print(f"Launch error for {app['name']}: {e}", flush=True)
+        return False
+        
+# ==============================================================================
 # HTML TEMPLATES (CLASSIC PLAY LAYOUT IN CHROMIUM WEBSITE BLUE PALETTE)
 # ==============================================================================
 SW_JS = """
@@ -1057,7 +1378,6 @@ STORE_HTML = r"""<!DOCTYPE html>
     overflow: hidden;
   }
 
-  /* Classic Elevated Play Bar in Chromium Blue */
   .topbar {
     background: var(--chr-primary);
     color: #fff;
@@ -1070,157 +1390,69 @@ STORE_HTML = r"""<!DOCTYPE html>
     z-index: 20;
     flex-shrink: 0;
   }
-  .brand {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 224px;
-    flex-shrink: 0;
-    cursor: pointer;
-  }
+  .brand { display: flex; align-items: center; gap: 10px; width: 224px; flex-shrink: 0; cursor: pointer; }
   .brand img { width: 34px; height: 34px; }
   .brand-title { font-size: 17px; font-weight: 500; line-height: 1.1; }
   .brand-sub { font-size: 11px; opacity: 0.9; }
 
   .search-wrap {
-    flex: 1;
-    max-width: 640px;
-    display: flex;
-    background: #fff;
-    border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.18);
-    overflow: hidden;
+    flex: 1; max-width: 640px; display: flex; background: #fff;
+    border-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,0.18); overflow: hidden;
   }
-  .search-wrap input {
-    flex: 1;
-    border: none;
-    outline: none;
-    padding: 10px 14px;
-    font-size: 14px;
-    color: var(--text);
-  }
+  .search-wrap input { flex: 1; border: none; outline: none; padding: 10px 14px; font-size: 14px; color: var(--text); }
   .search-btn {
-    background: var(--chr-primary-dark);
-    color: #fff;
-    border: none;
-    padding: 0 18px;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    letter-spacing: 0.4px;
+    background: var(--chr-primary-dark); color: #fff; border: none; padding: 0 18px;
+    font-size: 12px; font-weight: 600; cursor: pointer; letter-spacing: 0.4px;
   }
   .search-btn:hover { background: #174EA6; }
 
   .top-actions { margin-left: auto; display: flex; gap: 8px; }
   .top-btn {
-    background: rgba(255,255,255,0.16);
-    color: #fff;
-    border: 1px solid rgba(255,255,255,0.34);
-    border-radius: 2px;
-    padding: 7px 12px;
-    font-size: 12px;
-    font-weight: 500;
-    text-transform: uppercase;
-    cursor: pointer;
+    background: rgba(255,255,255,0.16); color: #fff; border: 1px solid rgba(255,255,255,0.34);
+    border-radius: 2px; padding: 7px 12px; font-size: 12px; font-weight: 500; text-transform: uppercase; cursor: pointer;
   }
   .top-btn:hover { background: rgba(255,255,255,0.26); }
 
-  /* Main Layout Shell */
   .shell { display: flex; flex: 1; overflow: hidden; }
   .rail {
-    width: 224px;
-    background: var(--rail);
-    border-right: 1px solid var(--divider);
-    display: flex;
-    flex-direction: column;
-    padding: 10px 0;
-    flex-shrink: 0;
-    overflow-y: auto;
+    width: 224px; background: var(--rail); border-right: 1px solid var(--divider);
+    display: flex; flex-direction: column; padding: 10px 0; flex-shrink: 0; overflow-y: auto;
   }
   .rail-item {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 13px 20px;
-    font-size: 14px;
-    font-weight: 500;
-    color: #3C4043;
-    cursor: pointer;
-    border-left: 4px solid transparent;
-    transition: background 0.12s;
+    display: flex; align-items: center; gap: 12px; padding: 13px 20px; font-size: 14px;
+    font-weight: 500; color: #3C4043; cursor: pointer; border-left: 4px solid transparent; transition: background 0.12s;
   }
   .rail-item:hover { background: #ECEFF1; }
-  .rail-item.active {
-    background: var(--chr-tint);
-    color: var(--chr-tint-text);
-    border-left-color: var(--chr-primary);
-    font-weight: 600;
-  }
+  .rail-item.active { background: var(--chr-tint); color: var(--chr-tint-text); border-left-color: var(--chr-primary); font-weight: 600; }
   .rail-sep { height: 1px; background: var(--divider); margin: 10px 16px; }
   .rail-badge {
-    margin-left: auto;
-    background: var(--chr-primary);
-    color: #fff;
-    border-radius: 10px;
-    padding: 1px 7px;
-    font-size: 11px;
-    font-weight: 600;
+    margin-left: auto; background: var(--chr-primary); color: #fff;
+    border-radius: 10px; padding: 1px 7px; font-size: 11px; font-weight: 600;
   }
   .rail-footer {
-    margin-top: auto;
-    padding: 14px 20px;
-    font-size: 11px;
-    color: var(--muted);
-    border-top: 1px solid var(--divider);
+    margin-top: auto; padding: 14px 20px; font-size: 11px; color: var(--muted);
+    border-top: 1px solid var(--divider); line-height: 1.5;
   }
+  .rail-ota-link { display: inline-block; margin-top: 3px; color: var(--chr-primary); font-weight: 600; cursor: pointer; }
+  .rail-ota-link:hover { text-decoration: underline; }
 
-  /* Subbar with Categories & View Toggle */
   .main-col { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
   .subbar {
-    background: #FFFFFF;
-    border-bottom: 1px solid var(--divider);
-    padding: 0 28px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    min-height: 46px;
-    flex-shrink: 0;
+    background: #FFFFFF; border-bottom: 1px solid var(--divider); padding: 0 28px;
+    display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 46px; flex-shrink: 0;
   }
   .cat-strip { display: flex; align-items: center; gap: 4px; overflow-x: auto; }
   .cat-tab {
-    padding: 13px 14px;
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.3px;
-    color: var(--muted);
-    cursor: pointer;
-    border-bottom: 3px solid transparent;
-    white-space: nowrap;
+    padding: 13px 14px; font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.3px;
+    color: var(--muted); cursor: pointer; border-bottom: 3px solid transparent; white-space: nowrap;
   }
   .cat-tab:hover { color: var(--text); }
   .cat-tab.active { color: var(--chr-primary); border-bottom-color: var(--chr-primary); }
 
-  .layout-toggle {
-    display: flex;
-    border: 1px solid var(--divider);
-    border-radius: 2px;
-    overflow: hidden;
-    flex-shrink: 0;
-  }
+  .layout-toggle { display: flex; border: 1px solid var(--divider); border-radius: 2px; overflow: hidden; flex-shrink: 0; }
   .layout-btn {
-    background: #fff;
-    border: none;
-    padding: 6px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    color: var(--muted);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    gap: 5px;
+    background: #fff; border: none; padding: 6px 10px; font-size: 11px; font-weight: 600;
+    text-transform: uppercase; color: var(--muted); cursor: pointer; display: flex; align-items: center; gap: 5px;
   }
   .layout-btn + .layout-btn { border-left: 1px solid var(--divider); }
   .layout-btn.active { background: var(--chr-tint); color: var(--chr-tint-text); }
@@ -1228,144 +1460,52 @@ STORE_HTML = r"""<!DOCTYPE html>
   .content { flex: 1; overflow-y: auto; padding: 20px 28px 90px 28px; }
   .content.detail-mode { padding: 0 0 90px 0; background: #fff; }
 
-  /* Store Front Hero Banner */
   .hero {
-    display: flex;
-    align-items: stretch;
-    background: #fff;
-    border-radius: 2px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.16);
-    overflow: hidden;
-    margin-bottom: 12px;
-    min-height: 172px;
+    display: flex; align-items: stretch; background: #fff; border-radius: 2px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.16); overflow: hidden; margin-bottom: 12px; min-height: 172px;
   }
   .hero-art {
-    width: 280px;
-    flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    position: relative;
-    padding: 24px;
-    cursor: pointer;
+    width: 280px; flex-shrink: 0; display: flex; align-items: center; justify-content: center;
+    position: relative; padding: 24px; cursor: pointer;
   }
-  .hero-art::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(135deg, rgba(255,255,255,0.18), rgba(0,0,0,0.22));
-  }
+  .hero-art::after { content: ""; position: absolute; inset: 0; background: linear-gradient(135deg, rgba(255,255,255,0.18), rgba(0,0,0,0.22)); }
   .hero-art img { width: 96px; height: 96px; object-fit: contain; position: relative; z-index: 1; filter: drop-shadow(0 4px 10px rgba(0,0,0,0.28)); }
-  .hero-body {
-    flex: 1;
-    padding: 24px 28px;
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-  }
+  .hero-body { flex: 1; padding: 24px 28px; display: flex; flex-direction: column; justify-content: center; }
   .hero-kicker { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--chr-primary); letter-spacing: 0.6px; margin-bottom: 6px; }
   .hero-title { font-size: 26px; font-weight: 400; margin: 0 0 8px 0; color: var(--text); cursor: pointer; }
   .hero-desc { font-size: 14px; color: var(--muted); margin: 0 0 16px 0; max-width: 580px; line-height: 1.45; }
   .hero-dots { display: flex; gap: 8px; margin-bottom: 22px; flex-wrap: wrap; }
   .hero-dot {
-    background: #fff;
-    border: 1px solid var(--divider);
-    border-radius: 2px;
-    padding: 4px 10px;
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--muted);
-    cursor: pointer;
-    text-transform: uppercase;
+    background: #fff; border: 1px solid var(--divider); border-radius: 2px; padding: 4px 10px;
+    font-size: 11px; font-weight: 600; color: var(--muted); cursor: pointer; text-transform: uppercase;
   }
   .hero-dot.active { background: var(--chr-primary); color: #fff; border-color: var(--chr-primary); }
 
-  /* Shelves */
   .shelf { margin-bottom: 26px; }
-  .section-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin: 0 0 12px 0;
-    gap: 12px;
-  }
+  .section-head { display: flex; align-items: center; justify-content: space-between; margin: 0 0 12px 0; gap: 12px; }
   .section-title { font-size: 20px; font-weight: 400; color: var(--text); margin: 0; }
   .section-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
   .more-btn {
-    background: var(--chr-primary);
-    color: #fff;
-    border: none;
-    border-radius: 2px;
-    padding: 6px 14px;
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.4px;
-    cursor: pointer;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.16);
+    background: var(--chr-primary); color: #fff; border: none; border-radius: 2px; padding: 6px 14px;
+    font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,0.16);
   }
   .more-btn:hover { background: var(--chr-primary-dark); }
 
-  /* Tile Grid Mode */
-  .grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(174px, 1fr));
-    gap: 12px;
-  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(174px, 1fr)); gap: 12px; }
   .card {
-    background: var(--card);
-    border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
-    padding: 13px;
-    display: flex;
-    flex-direction: column;
-    transition: box-shadow 0.15s;
+    background: var(--card); border-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,0.14);
+    padding: 13px; display: flex; flex-direction: column; transition: box-shadow 0.15s;
   }
   .card:hover { box-shadow: 0 3px 8px rgba(0,0,0,0.2); }
   .card-click { cursor: pointer; display: flex; flex-direction: column; flex: 1; }
-  .card-icon-wrap {
-    display: flex;
-    justify-content: center;
-    align-items: center;
-    height: 78px;
-    margin-bottom: 10px;
-  }
+  .card-icon-wrap { display: flex; justify-content: center; align-items: center; height: 78px; margin-bottom: 10px; }
   .card-icon { width: 64px; height: 64px; object-fit: contain; }
-  .card-title {
-    font-size: 14px;
-    font-weight: 500;
-    color: var(--text);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .card-meta {
-    font-size: 12px;
-    color: var(--muted);
-    margin: 2px 0 10px 0;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
+  .card-title { font-size: 14px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card-meta { font-size: 12px; color: var(--muted); margin: 2px 0 10px 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .card-actions { display: flex; gap: 6px; margin-top: auto; }
 
-  /* Single-Column List Row Mode (Classic Play Store Rows) */
-  .list-stack {
-    display: flex;
-    flex-direction: column;
-    background: #fff;
-    border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
-    overflow: hidden;
-  }
-  .list-row {
-    display: flex;
-    align-items: center;
-    gap: 16px;
-    padding: 12px 18px;
-    border-bottom: 1px solid #ECEFF1;
-    transition: background 0.12s;
-  }
+  .list-stack { display: flex; flex-direction: column; background: #fff; border-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,0.14); overflow: hidden; }
+  .list-row { display: flex; align-items: center; gap: 16px; padding: 12px 18px; border-bottom: 1px solid #ECEFF1; transition: background 0.12s; }
   .list-row:last-child { border-bottom: none; }
   .list-row:hover { background: #F8F9FA; }
   .row-click { display: flex; align-items: center; gap: 16px; flex: 1; min-width: 0; cursor: pointer; }
@@ -1376,17 +1516,9 @@ STORE_HTML = r"""<!DOCTYPE html>
   .row-desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row-actions { display: flex; gap: 8px; flex-shrink: 0; }
 
-  /* Buttons */
   .btn {
-    border: none;
-    border-radius: 2px;
-    padding: 7px 14px;
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.35px;
-    cursor: pointer;
-    transition: background 0.12s;
+    border: none; border-radius: 2px; padding: 7px 14px; font-size: 12px; font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.35px; cursor: pointer; transition: background 0.12s;
   }
   .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-play { background: var(--chr-primary); color: #fff; }
@@ -1400,228 +1532,68 @@ STORE_HTML = r"""<!DOCTYPE html>
   .btn-danger:hover:not(:disabled) { background: #FCE8E6; }
 
   .sys-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
-
-  .panel {
-    background: #fff;
-    border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
-    padding: 22px;
-    margin-bottom: 18px;
-  }
-  .pkg-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 9px 0;
-    border-bottom: 1px solid #ECEFF1;
-    font-size: 13px;
-  }
+  .panel { background: #fff; border-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,0.14); padding: 22px; margin-bottom: 18px; }
+  .pkg-row { display: flex; align-items: center; justify-content: space-between; padding: 9px 0; border-bottom: 1px solid #ECEFF1; font-size: 13px; }
   .pkg-row:last-child { border-bottom: none; }
 
   /* Full App Store Page */
   .sp-wrap { max-width: 860px; margin: 0 auto; background: #fff; min-height: 100%; }
-  .sp-hero {
-    height: 190px;
-    position: relative;
-    overflow: hidden;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-  }
-  .sp-hero-bg {
-    position: absolute;
-    inset: -20px;
-    background-size: cover;
-    background-position: center;
-    filter: blur(18px) brightness(0.75);
-    opacity: 0.55;
-  }
-  .sp-hero-geo {
-    position: relative;
-    z-index: 1;
-    width: 112px;
-    height: 112px;
-    object-fit: contain;
-    filter: drop-shadow(0 8px 18px rgba(0,0,0,0.32));
-  }
-  .sp-nav {
-    position: absolute;
-    top: 14px;
-    left: 14px;
-    right: 14px;
-    z-index: 2;
-    display: flex;
-    justify-content: space-between;
-  }
+  .sp-hero { height: 190px; position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; }
+  .sp-hero-bg { position: absolute; inset: -20px; background-size: cover; background-position: center; filter: blur(18px) brightness(0.75); opacity: 0.55; }
+  .sp-hero-geo { position: relative; z-index: 1; width: 112px; height: 112px; object-fit: contain; filter: drop-shadow(0 8px 18px rgba(0,0,0,0.32)); }
+  .sp-nav { position: absolute; top: 14px; left: 14px; right: 14px; z-index: 2; display: flex; justify-content: space-between; }
   .sp-circle-btn {
-    width: 38px;
-    height: 38px;
-    border-radius: 50%;
-    border: none;
-    background: rgba(0,0,0,0.32);
-    color: #fff;
-    font-size: 18px;
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    width: 38px; height: 38px; border-radius: 50%; border: none; background: rgba(0,0,0,0.32);
+    color: #fff; font-size: 18px; cursor: pointer; display: flex; align-items: center; justify-content: center;
   }
   .sp-circle-btn:hover { background: rgba(0,0,0,0.5); }
-
   .sp-head { padding: 20px 28px 16px 28px; display: flex; gap: 20px; align-items: flex-start; }
   .sp-icon { width: 82px; height: 82px; object-fit: contain; flex-shrink: 0; border-radius: 10px; }
   .sp-title { font-size: 26px; font-weight: 500; margin: 0 0 4px 0; color: var(--text); }
   .sp-pub { font-size: 14px; color: var(--chr-primary); font-weight: 500; margin-bottom: 6px; }
   .sp-badge-line { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .sp-pill {
-    display: inline-block;
-    border: 1px solid var(--divider);
-    padding: 1px 7px;
-    border-radius: 2px;
-    font-size: 11px;
-    font-weight: 600;
-    color: #3C4043;
-    background: #F8F9FA;
-  }
-
+  .sp-pill { display: inline-block; border: 1px solid var(--divider); padding: 1px 7px; border-radius: 2px; font-size: 11px; font-weight: 600; color: #3C4043; background: #F8F9FA; }
   .sp-actions { padding: 4px 28px 20px 28px; display: flex; gap: 12px; flex-wrap: wrap; }
   .sp-actions .btn { padding: 11px 22px; font-size: 13px; min-width: 140px; }
-
   .sp-divider { height: 1px; background: var(--divider); margin: 0 28px; }
-
-  .sp-badges {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 12px;
-    padding: 20px 28px;
-    text-align: center;
-  }
+  .sp-badges { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 20px 28px; text-align: center; }
   .sp-stat-circle {
-    width: 62px;
-    height: 62px;
-    border-radius: 50%;
-    border: 2.5px solid var(--chr-primary);
-    margin: 0 auto 8px auto;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    color: var(--text);
-    font-weight: 600;
-    font-size: 13px;
-    line-height: 1.1;
+    width: 62px; height: 62px; border-radius: 50%; border: 2.5px solid var(--chr-primary); margin: 0 auto 8px auto;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; color: var(--text); font-weight: 600; font-size: 13px; line-height: 1.1;
   }
-  .sp-stat-circle.solid {
-    background: var(--chr-primary);
-    color: #fff;
-    border-color: var(--chr-primary);
-  }
-  .sp-stat-circle.oct {
-    border-radius: 16px;
-    background: var(--chr-tint);
-    border-color: var(--chr-primary);
-    color: var(--chr-tint-text);
-    font-size: 11px;
-    padding: 4px;
-    word-break: break-all;
-  }
+  .sp-stat-circle.solid { background: var(--chr-primary); color: #fff; border-color: var(--chr-primary); }
+  .sp-stat-circle.oct { border-radius: 16px; background: var(--chr-tint); border-color: var(--chr-primary); color: var(--chr-tint-text); font-size: 11px; padding: 4px; word-break: break-all; }
   .sp-stat-label { font-size: 12px; color: var(--muted); }
-
-  .sp-tagline {
-    text-align: center;
-    font-size: 15px;
-    color: #3C4043;
-    padding: 18px 28px;
-    margin: 0;
-  }
-  .sp-info-box {
-    background: var(--chr-tint);
-    padding: 18px 28px;
-    margin: 0 0 8px 0;
-  }
+  .sp-tagline { text-align: center; font-size: 15px; color: #3C4043; padding: 18px 28px; margin: 0; }
+  .sp-info-box { background: var(--chr-tint); padding: 18px 28px; margin: 0 0 8px 0; }
   .sp-info-title { font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--chr-tint-text); letter-spacing: 0.5px; margin-bottom: 8px; }
   .sp-info-list { margin: 0; padding-left: 18px; font-size: 13px; color: #3C4043; line-height: 1.6; }
   .sp-info-list code { background: rgba(26,115,232,0.1); padding: 1px 5px; border-radius: 2px; font-size: 12px; }
-
   .sp-readmore-wrap { text-align: center; padding: 10px 28px 18px 28px; }
-  .sp-readmore {
-    background: none;
-    border: none;
-    color: var(--chr-primary);
-    font-size: 13px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.5px;
-    cursor: pointer;
-  }
-  .sp-full-desc {
-    display: none;
-    padding: 0 28px 20px 28px;
-    font-size: 13px;
-    color: #3C4043;
-    line-height: 1.6;
-    white-space: pre-wrap;
-    border-bottom: 1px solid var(--divider);
-  }
+  .sp-readmore { background: none; border: none; color: var(--chr-primary); font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; cursor: pointer; }
+  .sp-full-desc { display: none; padding: 0 28px 20px 28px; font-size: 13px; color: #3C4043; line-height: 1.6; white-space: pre-wrap; border-bottom: 1px solid var(--divider); }
   .sp-full-desc.open { display: block; }
-
   .sp-shots-sec { padding: 18px 28px 12px 28px; }
   .sp-shots { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
-  .sp-shot {
-    height: 190px;
-    border-radius: 2px;
-    box-shadow: 0 1px 4px rgba(0,0,0,0.22);
-    cursor: zoom-in;
-    flex-shrink: 0;
-  }
-
+  .sp-shot { height: 190px; border-radius: 2px; box-shadow: 0 1px 4px rgba(0,0,0,0.22); cursor: zoom-in; flex-shrink: 0; }
   .sp-similar { padding: 18px 28px 28px 28px; background: var(--canvas); border-top: 1px solid var(--divider); }
 
-  /* Screenshot Lightbox */
-  #lightbox {
-    position: fixed;
-    inset: 0;
-    background: rgba(0,0,0,0.82);
-    display: none;
-    align-items: center;
-    justify-content: center;
-    z-index: 90;
-    cursor: zoom-out;
-  }
+  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.82); display: none; align-items: center; justify-content: center; z-index: 90; cursor: zoom-out; }
   #lightbox.open { display: flex; }
   #lightbox img { max-width: 92vw; max-height: 90vh; border-radius: 2px; box-shadow: 0 8px 30px rgba(0,0,0,0.6); }
 
-  /* Live APT Progress Box */
   #task-box {
-    position: fixed;
-    bottom: 18px;
-    right: 22px;
-    width: 390px;
-    max-width: 92vw;
-    background: #fff;
-    border-radius: 2px;
-    box-shadow: 0 4px 16px rgba(0,0,0,0.26);
-    border-top: 3px solid var(--chr-primary);
-    padding: 14px 16px;
-    display: none;
-    z-index: 60;
+    position: fixed; bottom: 18px; right: 22px; width: 390px; max-width: 92vw; background: #fff;
+    border-radius: 2px; box-shadow: 0 4px 16px rgba(0,0,0,0.26); border-top: 3px solid var(--chr-primary);
+    padding: 14px 16px; display: none; z-index: 60;
   }
   #task-box.error { border-top-color: var(--chr-red); }
   .prog-track { width: 100%; height: 5px; background: #DADCE0; margin: 10px 0 8px 0; overflow: hidden; }
   .prog-fill { height: 100%; width: 0%; background: var(--chr-primary); transition: width 0.25s; }
   #task-box.error .prog-fill { background: var(--chr-red); }
   .log-box {
-    margin-top: 8px;
-    background: #202124;
-    color: #E8EAED;
-    font-family: monospace;
-    font-size: 11px;
-    padding: 8px;
-    max-height: 140px;
-    overflow-y: auto;
-    border-radius: 2px;
-    display: none;
-    white-space: pre-wrap;
+    margin-top: 8px; background: #202124; color: #E8EAED; font-family: monospace; font-size: 11px;
+    padding: 8px; max-height: 140px; overflow-y: auto; border-radius: 2px; display: none; white-space: pre-wrap;
   }
 
   /* Host OTA Update Panel */
@@ -1642,10 +1614,7 @@ STORE_HTML = r"""<!DOCTYPE html>
     font-size:12px; color:var(--chr-tint-text); font-weight:500;
   }
   .ota-indet-track { width:100%; height:4px; background:#D2E3FC; border-radius:2px; overflow:hidden; margin-top:8px; position:relative; }
-  .ota-indet-fill {
-    position:absolute; top:0; bottom:0; width:38%; background:var(--chr-primary); border-radius:2px;
-    animation:ota-slide 1.05s ease-in-out infinite;
-  }
+  .ota-indet-fill { position:absolute; top:0; bottom:0; width:38%; background:var(--chr-primary); border-radius:2px; animation:ota-slide 1.05s ease-in-out infinite; }
   @keyframes ota-slide { 0% { left:-38%; } 100% { left:100%; } }
   .ota-spin {
     display:inline-block; width:11px; height:11px; border:2px solid #BDC1C6; border-top-color:var(--chr-primary);
@@ -1670,8 +1639,7 @@ STORE_HTML = r"""<!DOCTYPE html>
   .ota-fill { height:100%; width:0%; background:var(--chr-primary); transition:width 0.25s ease; }
   .ota-fill.running {
     background:repeating-linear-gradient(-45deg, #1A73E8, #1A73E8 10px, #4285F4 10px, #4285F4 20px);
-    background-size:28px 28px;
-    animation:ota-stripes 0.8s linear infinite;
+    background-size:28px 28px; animation:ota-stripes 0.8s linear infinite;
   }
   .ota-fill.ok { background:#188038; }
   .ota-fill.error { background:var(--chr-red); }
@@ -1722,7 +1690,8 @@ STORE_HTML = r"""<!DOCTYPE html>
     </div>
     <div class="rail-footer">
       <b>ChromiumOS Super</b><br>
-      Host: <span id="host-ver">...</span>
+      Host: <span id="host-ver">...</span><br>
+      <span id="host-ota-mini"></span>
     </div>
   </div>
 
@@ -1765,6 +1734,8 @@ const HERO_CANDIDATES = [
 let allApps = [];
 let featured = [];
 let upgradable = [];
+let appsLoadError = "";
+let featuredLoadError = "";
 let hostVersion = "unknown";
 let currentView = "discover";
 let currentCat = "Home";
@@ -1791,6 +1762,10 @@ if ('launchQueue' in window) {
     if (!otaState.running) refreshOta(true);
   });
 }
+
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted && !otaState.running) refreshOta(true);
+});
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && !otaState.running && (Date.now() - lastAutoCheckTs) > 15000) {
@@ -1845,6 +1820,20 @@ function updateNavHighlight(view) {
   if (nav) nav.classList.add('active');
 }
 
+function updateFooterOtaStatus() {
+  const mini = document.getElementById('host-ota-mini');
+  if (!mini) return;
+  if (otaChecking) {
+    mini.innerHTML = '<span class="ota-spin"></span>Checking updates…';
+  } else if (otaInfo && otaInfo.update_available) {
+    mini.innerHTML = `<span class="rail-ota-link" onclick="switchView('updates')">Update: ${esc(otaInfo.latest)}</span>`;
+  } else if (otaInfo && otaInfo.latest) {
+    mini.innerHTML = '<span style="color:#137333;">Up to date</span>';
+  } else {
+    mini.innerHTML = '';
+  }
+}
+
 function updateUpdatesBadge() {
   const count = upgradable.length + (otaInfo && otaInfo.update_available ? 1 : 0);
   const b = document.getElementById('badge-updates');
@@ -1854,6 +1843,7 @@ function updateUpdatesBadge() {
   } else {
     b.style.display = 'none';
   }
+  updateFooterOtaStatus();
 }
 
 function parseHash() {
@@ -1877,26 +1867,15 @@ function goHome() {
   switchView('discover', 'Home');
 }
 
-function openAppPage(appId) {
-  location.hash = '#/app/' + encodeURIComponent(appId);
-}
-
-function openPkgPage(pkgName) {
-  location.hash = '#/pkg/' + encodeURIComponent(pkgName);
-}
+function openAppPage(appId) { location.hash = '#/app/' + encodeURIComponent(appId); }
+function openPkgPage(pkgName) { location.hash = '#/pkg/' + encodeURIComponent(pkgName); }
 
 function goBackFromDetail() {
-  if (history.length > 1) {
-    history.back();
-  } else {
-    detailRoute = null;
-    location.hash = '';
-    render();
-  }
+  if (history.length > 1) history.back();
+  else { detailRoute = null; location.hash = ''; render(); }
 }
 
 async function init() {
-  // Always check GitHub & live host version fresh on cold start without blocking initial render
   refreshOta(true);
   await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
   detailRoute = parseHash();
@@ -1905,19 +1884,32 @@ async function init() {
 }
 
 async function refreshApps() {
-  const res = await fetch('/api/apps');
-  allApps = await res.json();
-  document.getElementById('badge-apps').innerText = allApps.filter(a => !a.is_system).length;
+  try {
+    const res = await fetch('/api/apps', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    allApps = await res.json();
+    appsLoadError = "";
+    document.getElementById('badge-apps').innerText = allApps.filter(a => !a.is_system).length;
+  } catch (e) {
+    appsLoadError = String(e.message || e);
+  }
 }
 
 async function refreshFeatured() {
-  const res = await fetch('/api/featured');
-  featured = await res.json();
+  try {
+    const res = await fetch('/api/featured', { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    featured = await res.json();
+    featuredLoadError = "";
+  } catch (e) {
+    featuredLoadError = String(e.message || e);
+  }
 }
 
 async function refreshUpgradable() {
   try {
-    const res = await fetch('/api/upgradable');
+    const res = await fetch('/api/upgradable', { cache: 'no-store' });
+    if (!res.ok) return;
     const data = await res.json();
     upgradable = data.packages || [];
     hostVersion = data.host_version || 'unknown';
@@ -1930,13 +1922,14 @@ async function refreshOta(force=false) {
   if (otaChecking) return;
   otaChecking = true;
   lastAutoCheckTs = Date.now();
+  updateFooterOtaStatus();
   if (currentView === 'updates' && !detailRoute) syncOtaPanel();
 
   const minDelay = force ? new Promise(r => setTimeout(r, 400)) : Promise.resolve();
   try {
     const [infoRes, stRes] = await Promise.all([
-      fetch('/api/ota/check' + (force ? '?force=1' : '')),
-      fetch('/api/ota/status'),
+      fetch('/api/ota/check' + (force ? '?force=1' : ''), { cache: 'no-store' }),
+      fetch('/api/ota/status', { cache: 'no-store' }),
       minDelay,
     ]);
     otaInfo = await infoRes.json();
@@ -1952,6 +1945,7 @@ async function refreshOta(force=false) {
     otaInfo.error = 'Could not reach Store OTA endpoint.';
   } finally {
     otaChecking = false;
+    updateFooterOtaStatus();
     if (currentView === 'updates' && !detailRoute) syncOtaPanel();
   }
 }
@@ -1972,9 +1966,7 @@ function onSearchInput() {
   if (!detailRoute && currentView !== 'updates') render();
 }
 
-function onSearchKey(e) {
-  if (e.key === 'Enter') triggerSearch();
-}
+function onSearchKey(e) { if (e.key === 'Enter') triggerSearch(); }
 
 async function triggerSearch() {
   const q = document.getElementById('search-input').value.trim();
@@ -1996,10 +1988,7 @@ async function triggerSearch() {
 
 function renderSubbar(tabs, showToggle=true) {
   const sb = document.getElementById('subbar');
-  if ((!tabs || !tabs.length) && !showToggle) {
-    sb.style.display = 'none';
-    return;
-  }
+  if ((!tabs || !tabs.length) && !showToggle) { sb.style.display = 'none'; return; }
   sb.style.display = 'flex';
   const strip = (tabs || []).map(t =>
     `<div class="cat-tab ${currentCat===t?'active':''}" onclick="currentCat='${esc(t)}';searchResults=null;render()">${esc(t)}</div>`
@@ -2020,6 +2009,11 @@ function render() {
   const q = document.getElementById('search-input').value.trim().toLowerCase();
 
   if (currentView === 'discover') {
+    if (featuredLoadError) {
+      renderSubbar(['Home', 'Tools', 'Media', 'Graphics', 'Office', 'Internet', 'Games'], true);
+      content.innerHTML = `<div class="panel" style="text-align:center;"><h3>Could not load Store catalog</h3><p style="color:#5F6368;">${esc(featuredLoadError)}</p><button class="btn btn-play" onclick="init()">Retry</button></div>`;
+      return;
+    }
     const avail = uninstalledFeatured();
     renderSubbar(['Home', 'Tools', 'Media', 'Graphics', 'Office', 'Internet', 'Games'], true);
 
@@ -2078,18 +2072,10 @@ function render() {
       if (!avail.length) {
         html += `<div class="panel" style="text-align:center;color:#5F6368;">All curated featured apps are already installed. Search any Debian package in the bar above to discover more!</div>`;
       } else {
-        if (recommended.length) {
-          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Recommended for You</h2><button class="more-btn" onclick="switchView('discover','Tools')">More</button></div>${renderCollection(recommended, true)}</div>`;
-        }
-        if (mediaCreative.length) {
-          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Media &amp; Creative</h2><button class="more-btn" onclick="switchView('discover','Media')">More</button></div>${renderCollection(mediaCreative, true)}</div>`;
-        }
-        if (toolsOffice.length) {
-          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Essential Tools &amp; Office</h2><button class="more-btn" onclick="switchView('discover','Office')">More</button></div>${renderCollection(toolsOffice, true)}</div>`;
-        }
-        if (gamesRow.length) {
-          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Games &amp; Emulators</h2><button class="more-btn" onclick="switchView('games')">More</button></div>${renderCollection(gamesRow, true)}</div>`;
-        }
+        if (recommended.length) html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Recommended for You</h2><button class="more-btn" onclick="switchView('discover','Tools')">More</button></div>${renderCollection(recommended, true)}</div>`;
+        if (mediaCreative.length) html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Media &amp; Creative</h2><button class="more-btn" onclick="switchView('discover','Media')">More</button></div>${renderCollection(mediaCreative, true)}</div>`;
+        if (toolsOffice.length) html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Essential Tools &amp; Office</h2><button class="more-btn" onclick="switchView('discover','Office')">More</button></div>${renderCollection(toolsOffice, true)}</div>`;
+        if (gamesRow.length) html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Games &amp; Emulators</h2><button class="more-btn" onclick="switchView('games')">More</button></div>${renderCollection(gamesRow, true)}</div>`;
       }
       content.innerHTML = html;
     } else {
@@ -2119,6 +2105,11 @@ function render() {
       ${gamePicks.length ? `<div class="shelf"><div class="section-head"><h2 class="section-title">Discover Games</h2></div>${renderCollection(gamePicks, true)}</div>` : ''}
     `;
   } else if (currentView === 'apps') {
+    if (appsLoadError) {
+      renderSubbar([], true);
+      content.innerHTML = `<div class="panel" style="text-align:center;"><h3>Could not load Installed Apps</h3><p style="color:#5F6368;">${esc(appsLoadError)}</p><button class="btn btn-play" onclick="refreshApps().then(render)">Retry</button></div>`;
+      return;
+    }
     const base = visibleInstalledApps();
     const cats = ['All', ...Array.from(new Set(base.map(a => a.category))).sort()];
     if (!cats.includes(currentCat)) currentCat = 'All';
@@ -2167,9 +2158,7 @@ function appTile(app) {
   return `
     <div class="card">
       <div class="card-click" onclick="openAppPage('${esc(app.id)}')">
-        <div class="card-icon-wrap">
-          <img class="card-icon" loading="lazy" src="/api/icon/${encodeURIComponent(app.id)}" alt="">
-        </div>
+        <div class="card-icon-wrap"><img class="card-icon" loading="lazy" src="/api/icon/${encodeURIComponent(app.id)}" alt=""></div>
         <div class="card-title" title="${esc(app.name)}">${esc(app.name)}</div>
         <div class="card-meta">${esc(app.category)}</div>
       </div>
@@ -2202,21 +2191,16 @@ function appListRow(app) {
 
 function storeTile(pkg) {
   const title = pkg.title || pkg.name;
-  const iconSrc = pkg.installed_id
-    ? `/api/icon/${encodeURIComponent(pkg.installed_id)}`
-    : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const iconSrc = pkg.installed_id ? `/api/icon/${encodeURIComponent(pkg.installed_id)}` : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
   const clickFn = pkg.installed_id ? `openAppPage('${esc(pkg.installed_id)}')` : `openPkgPage('${esc(pkg.name)}')`;
   const btnHtml = pkg.installed_id
     ? `<button class="btn btn-play btn-flex" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
-    : (pkg.installed
-        ? `<button class="btn btn-flat btn-flex" onclick="${clickFn}">Installed</button>`
-        : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+    : (pkg.installed ? `<button class="btn btn-flat btn-flex" onclick="${clickFn}">Installed</button>`
+                     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
   return `
     <div class="card">
       <div class="card-click" onclick="${clickFn}">
-        <div class="card-icon-wrap">
-          <img class="card-icon" loading="lazy" src="${iconSrc}" alt="">
-        </div>
+        <div class="card-icon-wrap"><img class="card-icon" loading="lazy" src="${iconSrc}" alt=""></div>
         <div class="card-title" title="${esc(title)}">${esc(title)}</div>
         <div class="card-meta">${esc(pkg.cat || 'Debian Package')}</div>
       </div>
@@ -2227,15 +2211,12 @@ function storeTile(pkg) {
 
 function storeListRow(pkg) {
   const title = pkg.title || pkg.name;
-  const iconSrc = pkg.installed_id
-    ? `/api/icon/${encodeURIComponent(pkg.installed_id)}`
-    : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const iconSrc = pkg.installed_id ? `/api/icon/${encodeURIComponent(pkg.installed_id)}` : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
   const clickFn = pkg.installed_id ? `openAppPage('${esc(pkg.installed_id)}')` : `openPkgPage('${esc(pkg.name)}')`;
   const btnHtml = pkg.installed_id
     ? `<button class="btn btn-play" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
-    : (pkg.installed
-        ? `<button class="btn btn-flat" onclick="${clickFn}">Installed</button>`
-        : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+    : (pkg.installed ? `<button class="btn btn-flat" onclick="${clickFn}">Installed</button>`
+                     : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
   return `
     <div class="list-row">
       <div class="row-click" onclick="${clickFn}">
@@ -2252,8 +2233,7 @@ function storeListRow(pkg) {
 }
 
 async function openStorePage(type, id) {
-  const sb = document.getElementById('subbar');
-  sb.style.display = 'none';
+  document.getElementById('subbar').style.display = 'none';
   const content = document.getElementById('content');
   content.classList.add('detail-mode');
   content.innerHTML = '<div class="empty">Loading store page...</div>';
@@ -2272,11 +2252,9 @@ async function openStorePage(type, id) {
                                : uninstalledFeatured().filter(f => f.name !== d.package && f.cat === d.category)).slice(0, 4);
 
   const actionBtns = d.installed
-    ? `
-      <button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
-      <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
-      <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>
-    `
+    ? `<button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
+       <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
+       <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>`
     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}')">Install</button>`;
 
   const infoItems = [];
@@ -2300,7 +2278,6 @@ async function openStorePage(type, id) {
         </div>
         <img class="sp-hero-geo" src="${d.icon_url}" alt="">
       </div>
-
       <div class="sp-head">
         <img class="sp-icon" src="${d.icon_url}" alt="">
         <div style="min-width:0;flex:1;">
@@ -2313,48 +2290,27 @@ async function openStorePage(type, id) {
           </div>
         </div>
       </div>
-
       <div class="sp-actions">${actionBtns}</div>
       <div class="sp-divider"></div>
-
       <div class="sp-badges">
-        <div>
-          <div class="sp-stat-circle">${esc(d.download_size)}</div>
-          <div class="sp-stat-label">${d.installed ? 'Disk / Pkg' : 'Download'}</div>
-        </div>
-        <div>
-          <div class="sp-stat-circle oct">${esc(shortVer)}</div>
-          <div class="sp-stat-label">Version</div>
-        </div>
-        <div>
-          <div class="sp-stat-circle solid">&#10003;</div>
-          <div class="sp-stat-label">${esc(d.category)}</div>
-        </div>
-        <div>
-          <div class="sp-stat-circle solid" style="background:#4285F4;border-color:#4285F4;">${d.installed ? 'SHF' : 'DEB'}</div>
-          <div class="sp-stat-label">${d.installed ? 'Shelf Ready' : 'Debian Repo'}</div>
-        </div>
+        <div><div class="sp-stat-circle">${esc(d.download_size)}</div><div class="sp-stat-label">${d.installed ? 'Disk / Pkg' : 'Download'}</div></div>
+        <div><div class="sp-stat-circle oct">${esc(shortVer)}</div><div class="sp-stat-label">Version</div></div>
+        <div><div class="sp-stat-circle solid">&#10003;</div><div class="sp-stat-label">${esc(d.category)}</div></div>
+        <div><div class="sp-stat-circle solid" style="background:#4285F4;border-color:#4285F4;">${d.installed ? 'SHF' : 'DEB'}</div><div class="sp-stat-label">${d.installed ? 'Shelf Ready' : 'Debian Repo'}</div></div>
       </div>
-
       <div class="sp-divider"></div>
       <p class="sp-tagline">${esc(d.summary)}</p>
-
       <div class="sp-info-box">
         <div class="sp-info-title">Package Details</div>
         <ul class="sp-info-list">${infoItems.join('') || '<li>Managed by ChromiumOS Super</li>'}</ul>
       </div>
-
       ${extraDesc ? `
         <div class="sp-readmore-wrap">
           <button class="sp-readmore" id="sp-rm-btn" onclick="const b=document.getElementById('sp-full');b.classList.toggle('open');this.innerText=b.classList.contains('open')?'Show Less':'Read More'">Read More</button>
         </div>
         <div class="sp-full-desc" id="sp-full">${esc(extraDesc)}</div>
       ` : ''}
-
-      <div class="sp-shots-sec" id="sp-shots-sec" style="display:none;">
-        <div class="sp-shots" id="sp-shots"></div>
-      </div>
-
+      <div class="sp-shots-sec" id="sp-shots-sec" style="display:none;"><div class="sp-shots" id="sp-shots"></div></div>
       ${similar.length ? `
         <div class="sp-similar">
           <div class="section-head"><h2 class="section-title">Similar in ${esc(d.category)}</h2></div>
@@ -2374,9 +2330,7 @@ async function openStorePage(type, id) {
         const bg = document.getElementById('sp-hero-bg');
         if (sec && box) {
           if (bg) bg.style.backgroundImage = `url('${shots[0].large}')`;
-          box.innerHTML = shots.map(s =>
-            `<img class="sp-shot" loading="lazy" src="${esc(s.thumb)}" onclick="openLightbox('${esc(s.large)}')" alt="Screenshot">`
-          ).join('');
+          box.innerHTML = shots.map(s => `<img class="sp-shot" loading="lazy" src="${esc(s.thumb)}" onclick="openLightbox('${esc(s.large)}')" alt="Screenshot">`).join('');
           sec.style.display = 'block';
         }
       }
@@ -2384,42 +2338,18 @@ async function openStorePage(type, id) {
   }
 }
 
-function openLightbox(url) {
-  document.getElementById('lightbox-img').src = url;
-  document.getElementById('lightbox').classList.add('open');
-}
-
+function openLightbox(url) { document.getElementById('lightbox-img').src = url; document.getElementById('lightbox').classList.add('open'); }
 function launchApp(appId) { fetch('/api/exec/' + encodeURIComponent(appId)); }
 function pinApp(port, appId) { window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), 'superos_pin_' + port); }
-
-async function installPkg(pkg) {
-  await fetch('/api/install/' + encodeURIComponent(pkg));
-  pollProgress();
-}
-
-async function removeApp(appId, name) {
-  if (!confirm('Uninstall ' + name + '?')) return;
-  await fetch('/api/remove/' + encodeURIComponent(appId));
-  pollProgress();
-}
-
-async function runUpdateAll() {
-  await fetch('/api/update');
-  pollProgress();
-}
-
-function toggleLogs() {
-  const el = document.getElementById('t-logs');
-  el.style.display = el.style.display === 'block' ? 'none' : 'block';
-}
-
-function hideTaskBox() {
-  document.getElementById('task-box').style.display = 'none';
-}
+async function installPkg(pkg) { await fetch('/api/install/' + encodeURIComponent(pkg)); pollProgress(); }
+async function removeApp(appId, name) { if (!confirm('Uninstall ' + name + '?')) return; await fetch('/api/remove/' + encodeURIComponent(appId)); pollProgress(); }
+async function runUpdateAll() { await fetch('/api/update'); pollProgress(); }
+function toggleLogs() { const el = document.getElementById('t-logs'); el.style.display = el.style.display === 'block' ? 'none' : 'block'; }
+function hideTaskBox() { document.getElementById('task-box').style.display = 'none'; }
 
 async function pollProgress() {
   try {
-    const res = await fetch('/api/progress');
+    const res = await fetch('/api/progress', { cache: 'no-store' });
     const data = await res.json();
     const box = document.getElementById('task-box');
     const closeBtn = document.getElementById('t-close');
@@ -2444,12 +2374,8 @@ async function pollProgress() {
       const logs = document.getElementById('t-logs');
       logs.innerText = (data.logs || []).join('\n');
       closeBtn.style.display = 'inline-block';
-      if (data.status === 'error') {
-        box.classList.add('error');
-        logs.style.display = 'block';
-      } else {
-        setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
-      }
+      if (data.status === 'error') { box.classList.add('error'); logs.style.display = 'block'; }
+      else setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
       await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
       if (detailRoute) openStorePage(detailRoute.type, detailRoute.id);
       else render();
@@ -2552,10 +2478,7 @@ function syncOtaPanel() {
   }
 }
 
-function toggleOtaLogs() {
-  otaLogsOpen = !otaLogsOpen;
-  syncOtaPanel();
-}
+function toggleOtaLogs() { otaLogsOpen = !otaLogsOpen; syncOtaPanel(); }
 
 async function runOta(force=false) {
   if (force && !confirm('Reinstall the current host OTA bundle from GitHub?')) return;
@@ -2571,7 +2494,7 @@ async function runOta(force=false) {
 async function pollOta() {
   try {
     const wasRunning = otaState.running;
-    const res = await fetch('/api/ota/status');
+    const res = await fetch('/api/ota/status', { cache: 'no-store' });
     otaState = await res.json();
     if (currentView === 'updates' && !detailRoute) syncOtaPanel();
     if (wasRunning && !otaState.running) {
@@ -2595,9 +2518,7 @@ async function rebootHost() {
 }
 
 setInterval(pollProgress, 900);
-setInterval(() => {
-  if (otaState.running || (currentView === 'updates' && !detailRoute)) pollOta();
-}, 800);
+setInterval(() => { if (otaState.running || (currentView === 'updates' && !detailRoute)) pollOta(); }, 800);
 init();
 </script>
 </body>
@@ -2638,10 +2559,7 @@ def build_pin_page(title, manifest_url, icon_url, accent="#1A73E8", subtitle="Ad
   const btn = document.getElementById('pin-btn');
   const hint = document.getElementById('hint');
   window.addEventListener('beforeinstallprompt', (e) => {{
-    e.preventDefault();
-    deferredPrompt = e;
-    btn.style.display = 'inline-block';
-    hint.style.display = 'none';
+    e.preventDefault(); deferredPrompt = e; btn.style.display = 'inline-block'; hint.style.display = 'none';
   }});
   btn.addEventListener('click', async () => {{
     if (!deferredPrompt) return;
@@ -2671,6 +2589,8 @@ def build_launch_stub(app):
   </div>
 <script>setTimeout(() => window.close(), 150);</script>
 </body></html>"""
+
+
 # ==============================================================================
 # HTTP REQUEST HANDLER
 # ==============================================================================
@@ -2703,10 +2623,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/ota/restart-api":
             subprocess.Popen(
                 ["sudo", "chroot", "/proc/1/root", "/bin/sh", "-c", "sleep 0.5; restart superos-api"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
@@ -2714,10 +2631,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/ota/reboot":
             subprocess.Popen(
                 ["sudo", "chroot", "/proc/1/root", "/bin/sh", "-c", "sleep 1; /sbin/reboot"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
