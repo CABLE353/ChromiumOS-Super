@@ -707,7 +707,7 @@ check_upstart_file() {
 
     for bf in "$tmpdir"/block_*.sh; do
         [ -f "$bf" ] || continue
-        if ! sh -n "$bf" 2>"$tmpdir/sh.err"; then
+        if ! cat "$bf" | sh -n 2>"$tmpdir/sh.err"; then
             log_err "$label (${bf##*/}): POSIX sh syntax error: $(head -n 3 "$tmpdir/sh.err" | tr '\n' ' ')"
             rm -rf "$tmpdir"
             return 1
