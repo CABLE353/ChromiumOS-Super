@@ -1,11 +1,16 @@
 #!/bin/bash
-# ChromiumOS Super - USB Metal Unlocker
-# Unlocks an ALREADY-INSTALLED ChromeOS Flex disk (p12 EFI + active ROOT-A/B).
-# Leaves STATE (p1) 100% untouched.
+# ChromiumOS Super - Dual-Mode USB Metal Unlocker
+# Supports:
+#   1) ChromeOS Flex (Generic PC / MrChromebox Full ROM UEFI)
+#   2) Chromebook (Stock ChromeOS — Dev Mode + RW_LEGACY)
+#
+# Leaves STATE (p1) 100% untouched. Optionally offloads heavy app directories
+# (Steam, Games, Flatpak, /opt, APT cache) to a secondary ext4 drive/SD card.
 #
 # Usage:
-#   sudo ./superos-unlocker.sh /dev/sdX          # Real SATA/USB SSD
-#   sudo ./superos-unlocker.sh /dev/nvme0n1      # Real NVMe SSD
+#   sudo ./superos-unlocker.sh /dev/sdX          # SATA/USB SSD
+#   sudo ./superos-unlocker.sh /dev/nvme0n1      # NVMe SSD
+#   sudo ./superos-unlocker.sh /dev/mmcblk0      # Chromebook eMMC
 #   sudo ./superos-unlocker.sh /dev/loop0        # VM virtual disk test
 
 set -euo pipefail
@@ -22,7 +27,7 @@ TARGET_DEV="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ASSETS_DIR="$SCRIPT_DIR/assets"
 SUPEROS_GITHUB_REPO="${SUPEROS_GITHUB_REPO:-CABLE353/ChromiumOS-Super}"
-SUPEROS_VERSION="$(tr -d '\r\n ' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "v0.2.1")"
+SUPEROS_VERSION="$(tr -d '\r\n ' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "v0.2.6")"
 DEFAULT_ROOTFS_URL="${SUPEROS_ROOTFS_URL:-http://192.168.1.156:8080/superos-rootfs.tar.gz}"
 
 if [ -z "$TARGET_DEV" ] || [ ! -b "$TARGET_DEV" ]; then
@@ -42,25 +47,40 @@ part_path() {
     fi
 }
 
+get_parent_disk() {
+    local src="$1" pk
+    [ -n "$src" ] || return 0
+    pk="$(lsblk -no PKNAME "$src" 2>/dev/null | head -n1 | tr -d '[:space:]' || true)"
+    if [ -n "$pk" ]; then
+        echo "/dev/$pk"
+    elif [ -b "$src" ]; then
+        echo "$src"
+    fi
+}
+
 MNT_ROOT="/mnt/superos_unlock_root"
 MNT_EFI="/mnt/superos_unlock_efi"
+MNT_SEC="/mnt/superos_unlock_sec"
 
 cleanup() {
-    umount "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || \
-        umount -l "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || true
-    rmdir "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || true
+    umount "$MNT_SEC" "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || \
+        umount -l "$MNT_SEC" "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || true
+    rmdir "$MNT_SEC" "$MNT_ROOT" "$MNT_EFI" 2>/dev/null || true
 }
 trap cleanup EXIT
+
 # ==============================================================================
 # [U1.0] TARGET DISK VERIFICATION & ACTIVE SLOT DETECTION (A vs B)
 # ==============================================================================
 EFI_PART=$(part_path "$TARGET_DEV" 12)
+KERN_A=$(part_path "$TARGET_DEV" 2)
 ROOT_A=$(part_path "$TARGET_DEV" 3)
+KERN_B=$(part_path "$TARGET_DEV" 4)
 ROOT_B=$(part_path "$TARGET_DEV" 5)
 
 for p in "$EFI_PART" "$ROOT_A"; do
     if [ ! -b "$p" ]; then
-        echo "ERROR: $p not found. Are you sure $TARGET_DEV has ChromeOS Flex installed?"
+        echo "ERROR: $p not found. Are you sure $TARGET_DEV has ChromeOS / ChromeOS Flex installed?"
         exit 1
     fi
 done
@@ -68,48 +88,334 @@ done
 EFI_LABEL=$(blkid -o value -s PARTLABEL "$EFI_PART" 2>/dev/null || true)
 ROOTA_LABEL=$(blkid -o value -s PARTLABEL "$ROOT_A" 2>/dev/null || true)
 if [ "$EFI_LABEL" != "EFI-SYSTEM" ] || [ "$ROOTA_LABEL" != "ROOT-A" ]; then
-    echo "ERROR: Partition labels on $TARGET_DEV do not match ChromeOS Flex (p12='$EFI_LABEL', p3='$ROOTA_LABEL')."
+    echo "ERROR: Partition labels on $TARGET_DEV do not match ChromeOS (p12='$EFI_LABEL', p3='$ROOTA_LABEL')."
     echo "Refusing to modify this disk."
     exit 1
 fi
 
 ACTIVE_SLOT="A"
 ACTIVE_ROOT="$ROOT_A"
+ACTIVE_KERN="$KERN_A"
+ACTIVE_KERN_NUM=2
 if command -v cgpt &>/dev/null && [ -b "$ROOT_B" ]; then
     PRIO_A=$(cgpt show -i 2 -P "$TARGET_DEV" 2>/dev/null || echo 1)
     PRIO_B=$(cgpt show -i 4 -P "$TARGET_DEV" 2>/dev/null || echo 0)
     if [ "$PRIO_B" -gt "$PRIO_A" ]; then
         ACTIVE_SLOT="B"
         ACTIVE_ROOT="$ROOT_B"
+        ACTIVE_KERN="$KERN_B"
+        ACTIVE_KERN_NUM=4
     fi
 fi
 
+# ==============================================================================
+# [U1.5] INTERACTIVE SETUP WIZARD (DEVICE MODE + SECONDARY STORAGE OFFLOAD)
+# ==============================================================================
 echo "=================================================="
-echo "  ChromiumOS Super - USB Metal Unlocker"
+echo "  ChromiumOS Super - USB Metal Unlocker ($SUPEROS_VERSION)"
 echo "=================================================="
-echo "  Target Disk  : $TARGET_DEV"
-echo "  EFI Partition: $EFI_PART (EFI-SYSTEM)"
+echo "  Target Disk  : $TARGET_DEV (ROOT-$ACTIVE_SLOT)"
+echo ""
+echo "Select target device type:"
+echo "  1) ChromeOS Flex  (Generic PC / MrChromebox Full ROM UEFI)"
+echo "  2) Chromebook     (Stock ChromeOS — Dev Mode + RW_LEGACY)"
+echo ""
+
+DEVICE_MODE=""
+while [ -z "$DEVICE_MODE" ]; do
+    read -r -p "Enter choice [1/2]: " MODE_CHOICE
+    case "$MODE_CHOICE" in
+        1) DEVICE_MODE="flex" ;;
+        2) DEVICE_MODE="chromebook" ;;
+        *) echo "Please enter 1 or 2." ;;
+    esac
+done
+
+# Verify dm-verity status before modifying a stock Chromebook rootfs offline
+if [ "$DEVICE_MODE" = "chromebook" ]; then
+    echo ""
+    echo "[*] Chromebook (Stock ChromeOS / RW_LEGACY) mode selected."
+    echo "    Skipping p12 GRUB/EFI patching to keep Depthcharge boot intact."
+    if command -v dump_kernel_config >/dev/null 2>&1 && [ -b "$ACTIVE_KERN" ]; then
+        KCFG="$(dump_kernel_config "$ACTIVE_KERN" 2>/dev/null || true)"
+        if grep -qE 'dm_verity|root=/dev/dm-0|dm="' <<< "$KCFG"; then
+            echo ""
+            echo "ERROR: Rootfs verification (dm-verity) is still ENABLED on $ACTIVE_KERN (KERN-$ACTIVE_SLOT)."
+            echo "Modifying ROOT-$ACTIVE_SLOT offline right now would prevent ChromeOS from booting."
+            echo ""
+            echo "Boot into stock ChromeOS (Dev Mode), open Crosh -> 'shell', run:"
+            echo "  sudo /usr/share/vboot/bin/make_dev_ssd.sh --remove_rootfs_verification --partition $ACTIVE_KERN_NUM"
+            echo "Then reboot ChromeOS once, boot back into this USB, and re-run this script."
+            exit 1
+        else
+            echo "[+] Confirmed: dm-verity appears disabled on KERN-$ACTIVE_SLOT."
+        fi
+    else
+        echo ""
+        echo "[!] 'dump_kernel_config' is not available on this live USB to inspect KERN-$ACTIVE_SLOT."
+        echo "    Before continuing, you must have ALREADY run inside ChromeOS Dev Mode and rebooted:"
+        echo "      sudo /usr/share/vboot/bin/make_dev_ssd.sh --remove_rootfs_verification --partition $ACTIVE_KERN_NUM"
+        echo ""
+        read -r -p "Type YES if rootfs verification is already disabled (anything else aborts): " VERITY_ACK
+        if [ "$VERITY_ACK" != "YES" ]; then
+            echo "Aborted. Nothing was modified."
+            exit 1
+        fi
+    fi
+fi
+
+# Main storage capacity check (< 64GB triggers secondary drive recommendation)
+TARGET_BYTES="$(lsblk -d -n -b -o SIZE "$TARGET_DEV" 2>/dev/null | head -n1 | tr -d '[:space:]' || echo 0)"
+DETECTED_GB=$(( (TARGET_BYTES + 536870912) / 1073741824 ))
+[ "$DETECTED_GB" -lt 1 ] && DETECTED_GB=0
+
+echo ""
+MAIN_GB=""
+while [ -z "$MAIN_GB" ]; do
+    read -r -p "Enter main storage capacity in GB [detected ~${DETECTED_GB} GB, Enter to accept]: " CAP_IN
+    CAP_IN="$(tr -d '[:space:]' <<< "${CAP_IN:-}")"
+    if [ -z "$CAP_IN" ] && [ "$DETECTED_GB" -gt 0 ]; then
+        MAIN_GB="$DETECTED_GB"
+    elif [[ "$CAP_IN" =~ ^[0-9]+$ ]] && [ "$CAP_IN" -gt 0 ]; then
+        MAIN_GB="$CAP_IN"
+    else
+        echo "Please enter a positive whole number (e.g., 32, 64, 128)."
+    fi
+done
+
+USE_SECONDARY=false
+SEC_PART=""
+SEC_UUID=""
+
+if [ "$MAIN_GB" -lt 64 ]; then
+    echo ""
+    echo "[!] Main storage is ${MAIN_GB} GB (under 64 GB)."
+    echo "    ChromeOS dual root slots leave limited space on STATE (p1) for Steam, Flatpaks, and apps."
+    echo "    Recommended: offload app install directories to an SD card or secondary SSD/USB drive."
+    echo ""
+    echo "  1) Select an SD card or secondary drive for app install directories"
+    echo "  2) Skip and install everything under one drive (main storage)"
+    echo ""
+    while :; do
+        read -r -p "Enter choice [1/2]: " SEC_CHOICE
+        case "$SEC_CHOICE" in
+            1) USE_SECONDARY=true; break ;;
+            2) USE_SECONDARY=false; break ;;
+            *) echo "Please enter 1 or 2." ;;
+        esac
+    done
+else
+    echo ""
+    echo "[+] Main storage is ${MAIN_GB} GB (>= 64 GB). Single-drive install is recommended."
+    read -r -p "Optional: offload app install directories to a secondary drive anyway? [y/N]: " OPT_SEC
+    case "${OPT_SEC,,}" in
+        y|yes) USE_SECONDARY=true ;;
+        *) USE_SECONDARY=false ;;
+    esac
+fi
+
+if [ "$USE_SECONDARY" = true ]; then
+    # Exclude the target OS disk AND any disk backing the live USB environment
+    LIVE_DISKS=()
+    for mp in / /run/live/medium /cdrom /lib/live/mount/medium; do
+        if [ -d "$mp" ]; then
+            src="$(findmnt -no SOURCE "$mp" 2>/dev/null || true)"
+            pd="$(get_parent_disk "$src" || true)"
+            [ -n "$pd" ] && LIVE_DISKS+=("$pd")
+        fi
+    done
+
+    SEC_DISKS=()
+    while read -r dev dtype size_b; do
+        [ "$dtype" = "disk" ] || continue
+        [ "$dev" = "$TARGET_DEV" ] && continue
+        skip_live=false
+        for ld in "${LIVE_DISKS[@]:-}"; do
+            [ -n "$ld" ] && [ "$dev" = "$ld" ] && { skip_live=true; break; }
+        done
+        [ "$skip_live" = true ] && continue
+        case "$dev" in
+            /dev/loop*|/dev/zram*|/dev/ram*|/dev/sr*|/dev/dm-*) continue ;;
+        esac
+        [ "${size_b:-0}" -gt 0 ] 2>/dev/null || continue
+        SEC_DISKS+=("$dev")
+    done < <(lsblk -d -n -b -p -o NAME,TYPE,SIZE 2>/dev/null || true)
+
+    if [ ${#SEC_DISKS[@]} -eq 0 ]; then
+        echo ""
+        echo "[!] No other real connected drives or SD cards were detected."
+        read -r -p "Continue installing everything under one drive instead? [Y/n]: " FALLBACK_ONE
+        case "${FALLBACK_ONE,,}" in
+            n|no) echo "Aborted. Insert an SD card / secondary drive and re-run."; exit 1 ;;
+            *) USE_SECONDARY=false ;;
+        esac
+    else
+        echo ""
+        echo "Connected secondary drives / SD cards:"
+        for i in "${!SEC_DISKS[@]}"; do
+            d="${SEC_DISKS[$i]}"
+            dsize="$(lsblk -d -n -o SIZE "$d" 2>/dev/null | xargs || echo "?")"
+            dtran="$(lsblk -d -n -o TRAN "$d" 2>/dev/null | xargs || echo "unknown")"
+            dmodel="$(lsblk -d -n -o MODEL "$d" 2>/dev/null | xargs || echo "Unknown Drive")"
+            printf "  %d) %-16s %8s  [%-7s]  %s\n" "$((i + 1))" "$d" "$dsize" "$dtran" "$dmodel"
+        done
+        echo "  0) Skip — install everything under one drive"
+        echo ""
+
+        CHOSEN_DISK=""
+        while :; do
+            read -r -p "Select secondary drive number [0-${#SEC_DISKS[@]}]: " D_IDX
+            if [ "$D_IDX" = "0" ]; then
+                USE_SECONDARY=false
+                break
+            elif [[ "$D_IDX" =~ ^[0-9]+$ ]] && [ "$D_IDX" -ge 1 ] && [ "$D_IDX" -le ${#SEC_DISKS[@]} ]; then
+                CHOSEN_DISK="${SEC_DISKS[$((D_IDX - 1))]}"
+                break
+            else
+                echo "Please enter a number from 0 to ${#SEC_DISKS[@]}."
+            fi
+        done
+
+        if [ "$USE_SECONDARY" = true ] && [ -n "$CHOSEN_DISK" ]; then
+            echo ""
+            echo "Selected drive: $CHOSEN_DISK"
+            lsblk -p -o NAME,SIZE,FSTYPE,LABEL,MOUNTPOINT "$CHOSEN_DISK" | sed 's/^/  /'
+            echo ""
+            echo "App directories require Linux permissions & symlinks (ext4)."
+            echo "  1) Use an existing ext4 partition on $CHOSEN_DISK (non-destructive)"
+            echo "  2) Format entire $CHOSEN_DISK as GPT + ext4 (WIPES all data on $CHOSEN_DISK)"
+            echo "  3) Skip secondary storage and install everything under one drive"
+            echo ""
+
+            while [ -z "$SEC_PART" ] && [ "$USE_SECONDARY" = true ]; do
+                read -r -p "Enter choice [1/2/3]: " P_MODE
+                case "$P_MODE" in
+                    1)
+                        EXT4_PARTS=()
+                        while read -r pname ptype pfstype; do
+                            [ "$ptype" = "part" ] && [ "$pfstype" = "ext4" ] && EXT4_PARTS+=("$pname")
+                        done < <(lsblk -n -p -o NAME,TYPE,FSTYPE "$CHOSEN_DISK" 2>/dev/null || true)
+
+                        if [ ${#EXT4_PARTS[@]} -eq 0 ]; then
+                            echo "[!] No existing ext4 partitions found on $CHOSEN_DISK. Choose 2 to format or 3 to skip."
+                            continue
+                        fi
+
+                        echo "Available ext4 partitions:"
+                        for j in "${!EXT4_PARTS[@]}"; do
+                            ep="${EXT4_PARTS[$j]}"
+                            esize="$(lsblk -n -o SIZE "$ep" 2>/dev/null | xargs || echo "?")"
+                            elbl="$(lsblk -n -o LABEL "$ep" 2>/dev/null | xargs || echo "")"
+                            printf "  %d) %-18s %8s  %s\n" "$((j + 1))" "$ep" "$esize" "$elbl"
+                        done
+                        read -r -p "Pick ext4 partition [1-${#EXT4_PARTS[@]}]: " E_IDX
+                        if [[ "$E_IDX" =~ ^[0-9]+$ ]] && [ "$E_IDX" -ge 1 ] && [ "$E_IDX" -le ${#EXT4_PARTS[@]} ]; then
+                            SEC_PART="${EXT4_PARTS[$((E_IDX - 1))]}"
+                        else
+                            echo "Invalid selection."
+                        fi
+                        ;;
+                    2)
+                        MOUNTED_CHECK="$(lsblk -n -o MOUNTPOINT "$CHOSEN_DISK" 2>/dev/null | tr -d '[:space:]' || true)"
+                        if [ -n "$MOUNTED_CHECK" ]; then
+                            echo "[!] Refusing to format $CHOSEN_DISK because a partition on it is currently mounted."
+                            continue
+                        fi
+                        echo ""
+                        echo "WARNING: Formatting $CHOSEN_DISK will permanently ERASE ALL DATA on it."
+                        read -r -p "Type FORMAT (all caps) to proceed: " FMT_ACK
+                        if [ "$FMT_ACK" != "FORMAT" ]; then
+                            echo "Format canceled."
+                            continue
+                        fi
+                        echo "[*] Partitioning & formatting $CHOSEN_DISK as ext4..."
+                        if command -v parted >/dev/null 2>&1; then
+                            parted -s "$CHOSEN_DISK" mklabel gpt mkpart SUPEROS_APPS ext4 1MiB 100%
+                        elif command -v sgdisk >/dev/null 2>&1; then
+                            sgdisk -Z "$CHOSEN_DISK"
+                            sgdisk -n 1:2048:0 -t 1:8300 -c 1:SUPEROS_APPS "$CHOSEN_DISK"
+                        else
+                            echo "ERROR: Neither 'parted' nor 'sgdisk' is installed on this live USB."
+                            exit 1
+                        fi
+                        partprobe "$CHOSEN_DISK" 2>/dev/null || udevadm settle 2>/dev/null || sleep 2
+                        CAND_PART="$(part_path "$CHOSEN_DISK" 1)"
+                        for _ in 1 2 3 4 5; do
+                            [ -b "$CAND_PART" ] && break
+                            sleep 1
+                        done
+                        [ -b "$CAND_PART" ] || { echo "ERROR: Partition $CAND_PART did not appear after partitioning."; exit 1; }
+                        mkfs.ext4 -F -L SUPEROS_APPS "$CAND_PART"
+                        SEC_PART="$CAND_PART"
+                        ;;
+                    3)
+                        USE_SECONDARY=false
+                        ;;
+                    *)
+                        echo "Please enter 1, 2, or 3."
+                        ;;
+                esac
+            done
+        fi
+    fi
+fi
+
+# Create app install directories on chosen secondary drive now
+if [ "$USE_SECONDARY" = true ] && [ -n "$SEC_PART" ]; then
+    echo ""
+    echo "[*] Preparing app install directories on $SEC_PART..."
+    SEC_UUID="$(blkid -s UUID -o value "$SEC_PART" 2>/dev/null || true)"
+    [ -n "$SEC_UUID" ] || { echo "ERROR: Could not read UUID for $SEC_PART."; exit 1; }
+
+    mkdir -p "$MNT_SEC"
+    mount -o rw,suid,exec,noatime "$SEC_PART" "$MNT_SEC"
+    mkdir -p \
+        "$MNT_SEC/superos_apps/steam" \
+        "$MNT_SEC/superos_apps/games" \
+        "$MNT_SEC/superos_apps/flatpak" \
+        "$MNT_SEC/superos_apps/opt" \
+        "$MNT_SEC/superos_apps/apt-archives/partial"
+    chown -R 1000:1000 "$MNT_SEC/superos_apps/steam" "$MNT_SEC/superos_apps/games"
+    chown 0:0 "$MNT_SEC/superos_apps/flatpak" "$MNT_SEC/superos_apps/opt" "$MNT_SEC/superos_apps/apt-archives"
+    chmod 0755 "$MNT_SEC/superos_apps" "$MNT_SEC/superos_apps/steam" "$MNT_SEC/superos_apps/games" \
+               "$MNT_SEC/superos_apps/flatpak" "$MNT_SEC/superos_apps/opt" "$MNT_SEC/superos_apps/apt-archives"
+    sync
+    umount "$MNT_SEC"
+    echo "[+] Created superos_apps/{steam,games,flatpak,opt,apt-archives} on $SEC_PART (UUID=$SEC_UUID)"
+fi
+
+echo ""
+echo "=================================================="
+echo "  ChromiumOS Super - Configuration Summary"
+echo "=================================================="
+echo "  Device Mode  : $DEVICE_MODE"
+echo "  Target Disk  : $TARGET_DEV (~${MAIN_GB} GB)"
+echo "  EFI Partition: $EFI_PART ($( [ "$DEVICE_MODE" = "flex" ] && echo "PATCH" || echo "UNTOUCHED" ))"
 echo "  Active Root  : $ACTIVE_ROOT (ROOT-$ACTIVE_SLOT)"
+echo "  App Storage  : $( [ "$USE_SECONDARY" = true ] && echo "$SEC_PART (UUID=$SEC_UUID)" || echo "Single drive (STATE p1)" )"
 echo "  Assets Dir   : $ASSETS_DIR"
 echo "  STATE (p1)   : UNTOUCHED"
 echo "=================================================="
+read -r -p "Press Enter to begin unlocking (or Ctrl+C to abort)... " _
 
 # ==============================================================================
-# [U2.0] UNLOCK READ-ONLY BIT & MOUNT ACTIVE ROOT + EFI
+# [U2.0] UNLOCK READ-ONLY BIT & MOUNT ACTIVE ROOT (+ EFI ON FLEX)
 # ==============================================================================
-echo "[U2.0] Clearing ChromeOS read-only bit and mounting $ACTIVE_ROOT + $EFI_PART..."
+echo "[U2.0] Clearing ChromeOS read-only bit and mounting $ACTIVE_ROOT..."
 printf '\000' | dd of="$ACTIVE_ROOT" seek=$((0x464 + 3)) conv=notrunc count=1 bs=1 2>/dev/null
 e2fsck -fy "$ACTIVE_ROOT" || true
 
 mkdir -p "$MNT_ROOT" "$MNT_EFI"
 mount "$ACTIVE_ROOT" "$MNT_ROOT"
-mount "$EFI_PART" "$MNT_EFI"
+if [ "$DEVICE_MODE" = "flex" ]; then
+    mount "$EFI_PART" "$MNT_EFI"
+fi
 
 # ==============================================================================
 # [U3.0] UPDATE FREEZE & CUSTOM ANIMATED BOOT SPLASH
 # ==============================================================================
 # --- [U3.1] Freeze Stock Update Engine ---
-echo "[U3.1] Freezing stock update-engine so Flex cannot re-lock EFI..."
+echo "[U3.1] Freezing stock update-engine so updates cannot re-lock rootfs..."
 echo "manual" > "$MNT_ROOT/etc/init/update-engine.override"
 
 # --- [U3.2] Dynamic Boot Splash Injector ---
@@ -164,9 +470,29 @@ else
 fi
 
 # ==============================================================================
-# [U4.0] INJECT HOST SCRIPTS & UPSTART DAEMONS
+# [U4.0] INJECT HOST SCRIPTS, STORAGE CONFIG & UPSTART DAEMONS
 # ==============================================================================
 mkdir -p "$MNT_ROOT/etc/profile.d" "$MNT_ROOT/etc/init"
+
+# Write device mode & secondary storage config
+if [ "$USE_SECONDARY" = true ] && [ -n "$SEC_UUID" ]; then
+    cat << EOF_STOR > "$MNT_ROOT/etc/superos-storage.conf"
+DEVICE_MODE="$DEVICE_MODE"
+MODE="secondary"
+FS_UUID="$SEC_UUID"
+MOUNT_POINT="/run/superos-storage"
+APPS_SUBDIR="superos_apps"
+EOF_STOR
+else
+    cat << EOF_STOR > "$MNT_ROOT/etc/superos-storage.conf"
+DEVICE_MODE="$DEVICE_MODE"
+MODE="single"
+FS_UUID=""
+MOUNT_POINT="/run/superos-storage"
+APPS_SUBDIR="superos_apps"
+EOF_STOR
+fi
+chmod 0644 "$MNT_ROOT/etc/superos-storage.conf"
 
 # --- [U4.1a] /usr/bin/install-superos (Guarded First-Time Installer) ---
 echo "[U4.1a] Writing /usr/bin/install-superos (+ superos-install symlink)..."
@@ -204,9 +530,8 @@ URL="${URL:-$DEFAULT_URL}"
 
 [ "$EUID" -eq 0 ] || { echo "ERROR: Run with sudo: sudo install-superos"; exit 1; }
 [ ! -f /etc/debian_version ] || { echo "ERROR: Type 'exit' to return to ChromeOS Host Shell first."; exit 1; }
-[ -d /usr/local ] || { echo "ERROR: /usr/local is missing. Verify cros_debug is active."; exit 1; }
+[ -d /usr/local ] || { echo "ERROR: /usr/local is missing. Verify Developer Mode / cros_debug is active."; exit 1; }
 
-# Hard anti-wipe guard
 if [ -x "$TARGET_DIR/bin/bash" ] || [ -d "$TARGET_DIR/etc" ]; then
     if [ "$WIPE_MODE" != true ]; then
         echo "============================================================"
@@ -272,7 +597,8 @@ cat << 'EOF_UPDATE' > "$MNT_ROOT/usr/bin/update-superos"
 #!/bin/bash
 # ChromiumOS Super - Non-Destructive Host & Tooling OTA Updater
 # Updates host Upstart .conf files, Crosh hooks, /usr/bin/*-superos, and
-# external wrapper tools ONLY. Never touches Debian packages or /home/chronos.
+# external wrapper tools ONLY. Never touches Debian packages, /home/chronos,
+# or /etc/superos-storage.conf.
 set -euo pipefail
 
 GITHUB_REPO="__GITHUB_REPO__"
@@ -345,19 +671,16 @@ echo "[3/4] Remounting ChromeOS root read-write & updating host configs/tools...
 mount -o remount,rw /
 ROOT_RW=true
 
-# 1. Host Upstart configs (/etc/init/superos-*.conf)
 if [ -d "$PAYLOAD/host/etc/init" ]; then
     cp -f "$PAYLOAD/host/etc/init"/superos-*.conf /etc/init/
     chmod 0644 /etc/init/superos-*.conf
 fi
 
-# 2. Host Crosh auto-entry hook
 if [ -f "$PAYLOAD/host/etc/profile.d/99-superos-shell.sh" ]; then
     cp -f "$PAYLOAD/host/etc/profile.d/99-superos-shell.sh" /etc/profile.d/99-superos-shell.sh
     chmod 0644 /etc/profile.d/99-superos-shell.sh
 fi
 
-# 3. Host management commands
 for cmd in install-superos update-superos; do
     if [ -f "$PAYLOAD/host/usr/bin/$cmd" ]; then
         cp -f "$PAYLOAD/host/usr/bin/$cmd" "/usr/bin/$cmd"
@@ -366,7 +689,6 @@ for cmd in install-superos update-superos; do
 done
 ln -sf /usr/bin/install-superos /usr/bin/superos-install
 
-# 4. External wrapper tools inside Debian ONLY (Debian OS & /home/chronos untouched)
 if [ -d "$CHROOT/usr/local/bin" ]; then
     for tool in super super-bridge.py update-superos superos-fix-bwrap superos-audio-feeder.py; do
         if [ -f "$PAYLOAD/debian-tools/$tool" ]; then
@@ -379,13 +701,11 @@ if [ -d "$CHROOT/usr/local/bin" ]; then
     fi
 fi
 
-# 5. ChromeOS compositor hardware-overlay fix (prevents focus-loss flickering on Intel iGPUs)
 touch /etc/chrome_dev.conf
 grep -qxF -- "--enable-hardware-overlays=" /etc/chrome_dev.conf || \
     printf '\n--enable-hardware-overlays=\n' >> /etc/chrome_dev.conf
 chmod 0644 /etc/chrome_dev.conf
 
-# 6. Optional boot splash update
 if [ -x "$PAYLOAD/apply-splash.sh" ]; then
     bash "$PAYLOAD/apply-splash.sh" "$PAYLOAD" || true
 fi
@@ -407,7 +727,6 @@ EOF_UPDATE
 
 sed -i "s|__GITHUB_REPO__|${SUPEROS_GITHUB_REPO}|g" "$MNT_ROOT/usr/bin/update-superos"
 chmod 0755 "$MNT_ROOT/usr/bin/update-superos"
-
 
 # --- [U4.2] /etc/profile.d/99-superos-shell.sh (Crosh Auto-Entry SSH Hook) ---
 echo "[U4.2] Writing /etc/profile.d/99-superos-shell.sh..."
@@ -436,7 +755,7 @@ if [[ $- == *i* ]] && [ ! -f "/etc/debian_version" ] && [ -z "${SUPEROS_HOST_ONL
         )
 
         clear
-        echo "Starting SuperOS Environment..."
+        echo "Starting ChromiumOS Super Environment..."
         echo ">>> Type 'exit' at any time to drop back to the bare-metal ChromeOS Host Shell."
 
         if command -v ssh >/dev/null 2>&1; then
@@ -466,10 +785,10 @@ fi
 EOF_PROFILE
 chmod 0644 "$MNT_ROOT/etc/profile.d/99-superos-shell.sh"
 
-# --- [U4.3] /etc/init/superos-core.conf (Core Mounts, D-Bus, PulseAudio, Samba & SSH Bridge) ---
+# --- [U4.3] /etc/init/superos-core.conf (Core Mounts, Secondary Storage, D-Bus, PulseAudio, Samba & SSH Bridge) ---
 echo "[U4.3] Writing /etc/init/superos-core.conf..."
 cat << 'EOF_CORE' > "$MNT_ROOT/etc/init/superos-core.conf"
-description "SuperOS Core Mounts, Session D-Bus, PulseAudio, Samba & Local SSH Bridge"
+description "SuperOS Core Mounts, Secondary Storage, Session D-Bus, PulseAudio, Samba & Local SSH Bridge"
 start on started system-services
 task
 script
@@ -520,6 +839,9 @@ script
         ln -sf /run/shill/resolv.conf "$CHROOT/etc/resolv.conf" || true
     fi
     ln -sf /proc/self/mounts "$CHROOT/etc/mtab" || true
+    if [ -f /etc/superos-version ] && [ ! -f "$CHROOT/etc/superos-version" ]; then
+        cp -f /etc/superos-version "$CHROOT/etc/superos-version" 2>/dev/null || true
+    fi
 
     # --- [U4.3c] Post-/run-Mount Runtime Directories (Must Stay After /run Bind Mount) ---
     mkdir -p "$CHROOT/run/sshd" "$CHROOT/run/samba" "$CHROOT/run/user/1000" "$CHROOT/run/superos-audio"
@@ -539,6 +861,58 @@ script
     chmod 0777 "$CHROOT/home/chronos/SuperOS_Share"
     chown -R 1000:1000 /home/chronos/.local 2>/dev/null || true
     mountpoint -q "$CHROOT_APP_DIR" || mount --bind "$HOST_APP_DIR" "$CHROOT_APP_DIR" || true
+
+    # --- [U4.3d2] Optional Secondary Storage Offload (by UUID, POSIX sh safe) ---
+    if [ -f /etc/superos-storage.conf ]; then
+        . /etc/superos-storage.conf
+        if [ "${MODE:-single}" = "secondary" ] && [ -n "${FS_UUID:-}" ]; then
+            SEC_MNT="${MOUNT_POINT:-/run/superos-storage}"
+            SEC_SUB="${APPS_SUBDIR:-superos_apps}"
+            SEC_DEV=""
+            for _ in 1 2 3 4 5; do
+                SEC_DEV="$(blkid -U "$FS_UUID" 2>/dev/null || findfs "UUID=$FS_UUID" 2>/dev/null || true)"
+                [ -n "$SEC_DEV" ] && break
+                sleep 1
+            done
+            if [ -n "$SEC_DEV" ] && [ -b "$SEC_DEV" ]; then
+                mkdir -p "$SEC_MNT"
+                if ! mountpoint -q "$SEC_MNT"; then
+                    mount -o rw,suid,exec,noatime "$SEC_DEV" "$SEC_MNT" || echo "[!] [U4.3d2] Failed to mount $SEC_DEV"
+                fi
+                if mountpoint -q "$SEC_MNT"; then
+                    SEC_BASE="$SEC_MNT/$SEC_SUB"
+                    mkdir -p \
+                        "$SEC_BASE/steam" \
+                        "$SEC_BASE/games" \
+                        "$SEC_BASE/flatpak" \
+                        "$SEC_BASE/opt" \
+                        "$SEC_BASE/apt-archives/partial"
+                    chown 1000:1000 "$SEC_BASE/steam" "$SEC_BASE/games" 2>/dev/null || true
+
+                    seed_and_bind() {
+                        src="$1"
+                        dst="$2"
+                        mkdir -p "$src" "$dst"
+                        if [ -z "$(ls -A "$src" 2>/dev/null)" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
+                            cp -a "$dst/." "$src/" 2>/dev/null || true
+                        fi
+                        mountpoint -q "$dst" || mount --bind "$src" "$dst" || true
+                    }
+
+                    seed_and_bind "$SEC_BASE/steam" "$CHROOT/home/chronos/.local/share/Steam"
+                    seed_and_bind "$SEC_BASE/games" "$CHROOT/home/chronos/Games"
+                    seed_and_bind "$SEC_BASE/flatpak" "$CHROOT/var/lib/flatpak"
+                    seed_and_bind "$SEC_BASE/opt" "$CHROOT/opt"
+                    seed_and_bind "$SEC_BASE/apt-archives" "$CHROOT/var/cache/apt/archives"
+                    mkdir -p "$CHROOT/var/cache/apt/archives/partial"
+                    chroot "$CHROOT" chown _apt:root /var/cache/apt/archives/partial 2>/dev/null || true
+                    echo "[U4.3d2] Mounted secondary app storage ($SEC_DEV, UUID=$FS_UUID) into Debian."
+                fi
+            else
+                echo "[!] [U4.3d2] Secondary storage UUID=$FS_UUID not found; continuing on main storage."
+            fi
+        fi
+    fi
 
     if [ -x "$CHROOT/usr/sbin/smbd" ]; then
         chroot "$CHROOT" /usr/sbin/smbd -D || true
@@ -731,52 +1105,53 @@ grep -qxF -- "--enable-hardware-overlays=" "$MNT_ROOT/etc/chrome_dev.conf" || \
 chmod 0644 "$MNT_ROOT/etc/chrome_dev.conf"
 
 # ==============================================================================
-# [U5.0] EFI BOOTLOADER PATCHING (REVERSIBLE BACKUP + GRUB + CROS_DEBUG)
+# [U5.0] EFI BOOTLOADER PATCHING (CHROMEOS FLEX MODE ONLY)
 # ==============================================================================
-# --- [U5.1] Backup Stock EFI Files ---
-echo "[U5.1] Backing up original EFI bootloader..."
-BACKUP_DIR="$MNT_EFI/efi/boot/.superos_backup"
-if [ ! -d "$BACKUP_DIR" ]; then
-    mkdir -p "$BACKUP_DIR"
-    cp -a "$MNT_EFI/efi/boot/bootx64.efi" "$BACKUP_DIR/" 2>/dev/null || true
-    cp -a "$MNT_EFI/efi/boot/grub.cfg" "$BACKUP_DIR/" 2>/dev/null || true
-fi
+if [ "$DEVICE_MODE" = "flex" ]; then
+    echo "[U5.1] Backing up original EFI bootloader..."
+    BACKUP_DIR="$MNT_EFI/efi/boot/.superos_backup"
+    if [ ! -d "$BACKUP_DIR" ]; then
+        mkdir -p "$BACKUP_DIR"
+        cp -a "$MNT_EFI/efi/boot/bootx64.efi" "$BACKUP_DIR/" 2>/dev/null || true
+        cp -a "$MNT_EFI/efi/boot/grub.cfg" "$BACKUP_DIR/" 2>/dev/null || true
+    fi
 
-# --- [U5.2] Patch GRUB & Syslinux Configs ---
-echo "[U5.2] Patching GRUB & Syslinux configs (cros_debug + slot priorities)..."
-for CFG in $(find "$MNT_EFI" "$MNT_ROOT/boot" -name "grub.cfg" 2>/dev/null); do
-    sed -i \
-        -e 's/^defaultA=.*/defaultA=0/' \
-        -e 's/^defaultB=.*/defaultB=1/' \
-        -e '/^[[:space:]]*linux / { /cros_debug/! s/cros_efi/cros_efi cros_debug/ }' \
-        "$CFG"
-    grep -q '^set prioA=' "$CFG" || sed -i '/^gptpriority .* prioA/i set prioA=15\nset prioB=0' "$CFG"
-done
+    echo "[U5.2] Patching GRUB & Syslinux configs (cros_debug + slot priorities)..."
+    for CFG in $(find "$MNT_EFI" "$MNT_ROOT/boot" -name "grub.cfg" 2>/dev/null); do
+        sed -i \
+            -e 's/^defaultA=.*/defaultA=0/' \
+            -e 's/^defaultB=.*/defaultB=1/' \
+            -e '/^[[:space:]]*linux / { /cros_debug/! s/cros_efi/cros_efi cros_debug/ }' \
+            "$CFG"
+        grep -q '^set prioA=' "$CFG" || sed -i '/^gptpriority .* prioA/i set prioA=15\nset prioB=0' "$CFG"
+    done
 
-if [ -f "$MNT_EFI/syslinux/default.cfg" ]; then
-    sed -i 's/chromeos-vhd\.A/chromeos-hd.A/g; s/chromeos-vhd\.B/chromeos-hd.B/g' "$MNT_EFI/syslinux/default.cfg"
-fi
-for SYSCFG in $(find "$MNT_EFI/syslinux" -name "*.cfg" 2>/dev/null); do
-    sed -i '/^[[:space:]]*append / { /cros_debug/! s/cros_legacy/cros_legacy cros_debug/ }' "$SYSCFG"
-done
+    if [ -f "$MNT_EFI/syslinux/default.cfg" ]; then
+        sed -i 's/chromeos-vhd\.A/chromeos-hd.A/g; s/chromeos-vhd\.B/chromeos-hd.B/g' "$MNT_EFI/syslinux/default.cfg"
+    fi
+    for SYSCFG in $(find "$MNT_EFI/syslinux" -name "*.cfg" 2>/dev/null); do
+        sed -i '/^[[:space:]]*append / { /cros_debug/! s/cros_legacy/cros_legacy cros_debug/ }' "$SYSCFG"
+    done
 
-# --- [U5.3] Install Offline or Forged GRUB bootx64.efi ---
-echo "[U5.3] Installing generic GRUB bootx64.efi..."
-if [ -f "$ASSETS_DIR/bootx64.efi" ]; then
-    echo "       -> Copying bundled offline assets/bootx64.efi..."
-    cp "$ASSETS_DIR/bootx64.efi" "$MNT_EFI/efi/boot/bootx64.efi"
-elif command -v grub-mkimage &>/dev/null; then
-    echo "       -> Forging generic GRUB bootx64.efi..."
-    grub-mkimage -O x86_64-efi -o "$MNT_EFI/efi/boot/bootx64.efi" -p /efi/boot \
-        part_gpt fat ext2 normal boot linux configfile loopback chain \
-        efifwsetup efi_gop efi_uga ls search search_label search_fs_uuid \
-        search_fs_file echo test all_video minicmd
+    echo "[U5.3] Installing generic GRUB bootx64.efi..."
+    if [ -f "$ASSETS_DIR/bootx64.efi" ]; then
+        echo "       -> Copying bundled offline assets/bootx64.efi..."
+        cp "$ASSETS_DIR/bootx64.efi" "$MNT_EFI/efi/boot/bootx64.efi"
+    elif command -v grub-mkimage &>/dev/null; then
+        echo "       -> Forging generic GRUB bootx64.efi..."
+        grub-mkimage -O x86_64-efi -o "$MNT_EFI/efi/boot/bootx64.efi" -p /efi/boot \
+            part_gpt fat ext2 normal boot linux configfile loopback chain \
+            efifwsetup efi_gop efi_uga ls search search_label search_fs_uuid \
+            search_fs_file echo test all_video minicmd
+    else
+        echo "ERROR: Neither assets/bootx64.efi nor grub-mkimage found!"
+        exit 1
+    fi
+
+    [ -d "$MNT_ROOT/boot/efi/boot" ] && cp "$MNT_EFI/efi/boot/bootx64.efi" "$MNT_ROOT/boot/efi/boot/bootx64.efi"
 else
-    echo "ERROR: Neither assets/bootx64.efi nor grub-mkimage found!"
-    exit 1
+    echo "[U5.0] Skipped EFI/GRUB patching (Chromebook RW_LEGACY / Depthcharge mode)."
 fi
-
-[ -d "$MNT_ROOT/boot/efi/boot" ] && cp "$MNT_EFI/efi/boot/bootx64.efi" "$MNT_ROOT/boot/efi/boot/bootx64.efi"
 
 # ==============================================================================
 # [U6.0] CLEAN UNMOUNT & STRICT FILESYSTEM VERIFICATION
@@ -784,13 +1159,17 @@ fi
 echo "[U6.0] Unmounting and verifying $ACTIVE_ROOT..."
 sync
 umount "$MNT_ROOT"
-umount "$MNT_EFI"
+[ "$DEVICE_MODE" = "flex" ] && umount "$MNT_EFI"
 e2fsck -fy "$ACTIVE_ROOT" || true
 e2fsck -fn "$ACTIVE_ROOT"
 sync
 
 echo ""
-echo "[+] Metal Unlock complete on $TARGET_DEV (ROOT-$ACTIVE_SLOT)!"
-echo "    1. Remove this USB and reboot into ChromeOS Flex."
+echo "[+] Unlock complete on $TARGET_DEV (mode=$DEVICE_MODE, ROOT-$ACTIVE_SLOT)!"
+if [ "$USE_SECONDARY" = true ]; then
+    echo "    Secondary app storage configured (UUID=$SEC_UUID)."
+    echo "    Bind targets: ~/.local/share/Steam, ~/Games, /var/lib/flatpak, /opt, /var/cache/apt/archives"
+fi
+echo "    1. Remove this USB and reboot into ChromeOS."
 echo "    2. Sign in, open Crosh (Ctrl+Alt+T) -> 'shell', and run: sudo superos-install"
 echo "    3. Reboot once after install to activate mounts, D-Bus, Audio, Samba, API & SSH."
