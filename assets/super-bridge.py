@@ -1,499 +1,1921 @@
 #!/usr/bin/env python3
-import http.server
-import socketserver
-import subprocess
-import urllib.parse
-import os
-import json
-import glob
+"""ChromiumOS Super Store & Native Shelf Bridge (Classic Play Edition)."""
+
 import base64
+import glob
+import hashlib
+import http.server
+import json
+import math
+import os
+import shlex
+import shutil
+import struct
+import subprocess
 import threading
 import time
-import hashlib
+import urllib.parse
+import zlib
 
 os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:" + os.environ.get("PATH", "")
 os.environ["HOME"] = "/home/chronos"
 os.environ["XDG_CONFIG_HOME"] = "/home/chronos/.config"
 
-C_BG, C_SURFACE, C_BORDER, C_PRIMARY, C_TEXT, C_MUTED, C_DANGER = "#202124", "#292a2d", "#5f6368", "#8ab4f8", "#e8eaed", "#9aa0a6", "#f28b82"
+CONFIG_DIR = "/home/chronos/.config/chromiumos-super"
+SHORTCUTS_FILE = os.path.join(CONFIG_DIR, "shortcuts.json")
+os.makedirs(CONFIG_DIR, exist_ok=True)
 
+STORE_NAME = "ChromiumOS Super Store"
+SHORTCUTS_PORT = 18000
+
+CURATED_APPS = [
+    {"name": "vlc", "title": "VLC Media Player", "cat": "Multimedia", "desc": "Plays virtually any local video, DVD, or network stream."},
+    {"name": "gimp", "title": "GIMP", "cat": "Graphics", "desc": "Full-featured GNU Image Manipulation Program for photo editing."},
+    {"name": "inkscape", "title": "Inkscape", "cat": "Graphics", "desc": "Vector graphics editor for SVG icons, logos, and illustrations."},
+    {"name": "libreoffice", "title": "LibreOffice", "cat": "Office", "desc": "Complete open-source office suite (Writer, Calc, Impress)."},
+    {"name": "thunar", "title": "Thunar File Manager", "cat": "Tools", "desc": "Fast, lightweight desktop file manager with tabs and split view."},
+    {"name": "geany", "title": "Geany IDE", "cat": "Tools", "desc": "Lightweight, snappy text editor and code IDE."},
+    {"name": "audacity", "title": "Audacity", "cat": "Multimedia", "desc": "Multi-track audio editor and recorder."},
+    {"name": "firefox-esr", "title": "Firefox ESR", "cat": "Internet", "desc": "Desktop Mozilla Firefox browser running natively in Debian."},
+    {"name": "krita", "title": "Krita", "cat": "Graphics", "desc": "Digital painting and illustration studio."},
+    {"name": "filezilla", "title": "FileZilla", "cat": "Internet", "desc": "Fast FTP, FTPS, and SFTP file transfer client."},
+    {"name": "obs-studio", "title": "OBS Studio", "cat": "Multimedia", "desc": "Screen recording and live streaming studio."},
+    {"name": "retroarch", "title": "RetroArch", "cat": "Games", "desc": "Frontend for retro emulators and classic game engines."},
+    {"name": "dosbox", "title": "DOSBox", "cat": "Games", "desc": "x86 emulator for classic DOS games and software."},
+    {"name": "mousepad", "title": "Mousepad", "cat": "Tools", "desc": "Clean, simple lightweight text editor."},
+]
+
+# ==============================================================================
+# ICON GENERATION (SHOPPING BAG + CHROMIUM WHEEL + WHITE 'S')
+# ==============================================================================
+STORE_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
+  <defs>
+    <filter id="sh" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#000000" flood-opacity="0.22"/>
+    </filter>
+    <clipPath id="wheelClip">
+      <circle cx="96" cy="116" r="44"/>
+    </clipPath>
+  </defs>
+  <!-- Bag Handle -->
+  <path d="M 68 54 C 68 24, 124 24, 124 54" fill="none" stroke="#CFD8DC" stroke-width="11" stroke-linecap="round"/>
+  <path d="M 68 54 C 68 24, 124 24, 124 54" fill="none" stroke="#ECEFF1" stroke-width="6" stroke-linecap="round"/>
+  <!-- Shopping Bag Body -->
+  <rect x="24" y="48" width="144" height="130" rx="14" fill="#FAFAFA" stroke="#E0E0E0" stroke-width="2" filter="url(#sh)"/>
+  <!-- Bag Top Fold Lip -->
+  <path d="M 25 62 L 167 62 L 167 59 C 167 52, 162 49, 155 49 L 37 49 C 30 49, 25 52, 25 59 Z" fill="#EEEEEE"/>
+  <circle cx="68" cy="61" r="4.5" fill="#B0BEC5"/>
+  <circle cx="124" cy="61" r="4.5" fill="#B0BEC5"/>
+  <!-- Chromium Wheel (3 tangent-swept segments) -->
+  <g clip-path="url(#wheelClip)">
+    <!-- Top Deep Blue -->
+    <path d="M 96 95 L 152 95 L 152 55 L 40 55 L 40 95 L 77.8 126.5 Z" fill="#3367D6"/>
+    <!-- Bottom-Right Light Ice Blue -->
+    <path d="M 96 95 L 152 95 L 152 170 L 82 170 L 114.2 126.5 Z" fill="#A6C8FF"/>
+    <!-- Bottom-Left Medium Sky Blue -->
+    <path d="M 77.8 126.5 L 40 62 L 40 170 L 82 170 L 114.2 126.5 Z" fill="#669DF6"/>
+  </g>
+  <!-- White Ring & Center Blue Core -->
+  <circle cx="96" cy="116" r="21" fill="#FFFFFF"/>
+  <circle cx="96" cy="116" r="17" fill="#1A73E8"/>
+  <!-- Crisp White 'S' -->
+  <text x="96" y="124.5" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" font-weight="700" font-size="25" fill="#FFFFFF">S</text>
+</svg>"""
+
+_PNG_CACHE = {}
+
+
+def _encode_png_rgba(w, h, rgba_bytes):
+    def chunk(ctype, data):
+        return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", zlib.crc32(ctype + data) & 0xFFFFFFFF)
+
+    raw = bytearray()
+    stride = w * 4
+    for y in range(h):
+        raw.append(0)
+        start = y * stride
+        raw.extend(rgba_bytes[start:start + stride])
+    ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+
+
+def _rasterize_svg_via_tool(svg_bytes, size=192):
+    rsvg = shutil.which("rsvg-convert")
+    if rsvg:
+        try:
+            res = subprocess.run([rsvg, "-w", str(size), "-h", str(size), "-f", "png"], input=svg_bytes, capture_output=True, timeout=5)
+            if res.returncode == 0 and res.stdout.startswith(b"\x89PNG"):
+                return res.stdout
+        except Exception:
+            pass
+    return None
+
+
+def _render_store_icon_png_pure(size=192):
+    """Zero-dependency antialiased PNG of the shopping bag + Chromium wheel + white 'S'."""
+    s = size / 192.0
+    buf = bytearray(size * size * 4)
+
+    def blend(idx, r, g, b, a):
+        if a <= 0:
+            return
+        if a >= 255 or buf[idx + 3] == 0:
+            buf[idx] = r
+            buf[idx + 1] = g
+            buf[idx + 2] = b
+            buf[idx + 3] = a
+            return
+        fa = a / 255.0
+        inv = 1.0 - fa
+        buf[idx] = int(r * fa + buf[idx] * inv)
+        buf[idx + 1] = int(g * fa + buf[idx + 1] * inv)
+        buf[idx + 2] = int(b * fa + buf[idx + 2] * inv)
+        buf[idx + 3] = min(255, int(a + buf[idx + 3] * inv))
+
+    def dist_s(px, py):
+        # Geometric S made from two stacked circular arcs + rounded endcaps
+        cx, cy = 96.0, 116.0
+        rad = 5.4
+        # Top arc centered at (cx, cy - rad), open from -28 deg to +90 deg
+        dx1, dy1 = px - cx, py - (cy - rad)
+        r1 = math.hypot(dx1, dy1)
+        ang1 = math.degrees(math.atan2(dy1, dx1))
+        if -28.0 < ang1 < 90.0:
+            # Distance to top-right endcap at -28 deg
+            ex1 = cx + rad * math.cos(math.radians(-28.0))
+            ey1 = (cy - rad) + rad * math.sin(math.radians(-28.0))
+            d1 = math.hypot(px - ex1, py - ey1)
+        else:
+            d1 = abs(r1 - rad)
+
+        # Bottom arc centered at (cx, cy + rad), open from +152 deg to -90 deg
+        dx2, dy2 = px - cx, py - (cy + rad)
+        r2 = math.hypot(dx2, dy2)
+        ang2 = math.degrees(math.atan2(dy2, dx2))
+        if ang2 > 152.0 or ang2 < -90.0:
+            ex2 = cx + rad * math.cos(math.radians(152.0))
+            ey2 = (cy + rad) + rad * math.sin(math.radians(152.0))
+            d2 = math.hypot(px - ex2, py - ey2)
+        else:
+            d2 = abs(r2 - rad)
+        return min(d1, d2)
+
+    cx, cy = 96.0, 116.0
+    r_outer, r_ring, r_core = 44.0, 21.0, 17.0
+
+    for y in range(size):
+        py = (y + 0.5) / s
+        for x in range(size):
+            px = (x + 0.5) / s
+            idx = (y * size + x) * 4
+
+            # 1. Handle arch centered at (96, 52), radius 28, half-thickness 5.5
+            if py <= 54.0:
+                hr = math.hypot(px - 96.0, py - 52.0)
+                hd = abs(hr - 28.0)
+                if hd < 6.0:
+                    alpha = int(max(0.0, min(1.0, 6.0 - hd)) * 255)
+                    col = (232, 236, 239) if hd < 2.8 else (196, 204, 210)
+                    blend(idx, col[0], col[1], col[2], alpha)
+
+            # 2. Rounded shopping bag body: x in [24, 168], y in [48, 178], radius 14
+            bx = max(abs(px - 96.0) - (72.0 - 14.0), 0.0)
+            by = max(abs(py - 113.0) - (65.0 - 14.0), 0.0)
+            bd = math.hypot(bx, by) - 14.0
+
+            # Drop shadow
+            sbx = max(abs(px - 96.0) - (72.0 - 14.0), 0.0)
+            sby = max(abs(py - 116.0) - (65.0 - 14.0), 0.0)
+            sbd = math.hypot(sbx, sby) - 14.0
+            if 0.0 <= sbd < 5.0 and bd > 0.0:
+                sa = int((1.0 - sbd / 5.0) * 55)
+                blend(idx, 0, 0, 0, sa)
+
+            if bd < 1.0:
+                ba = int(max(0.0, min(1.0, 1.0 - bd)) * 255)
+                if bd > -1.5:
+                    blend(idx, 216, 220, 224, ba)
+                elif py < 62.0:
+                    blend(idx, 238, 240, 242, ba)
+                else:
+                    blend(idx, 250, 250, 250, ba)
+
+                # Bag handle eyelets
+                for ex in (68.0, 124.0):
+                    ed = math.hypot(px - ex, py - 61.0) - 4.2
+                    if ed < 1.0:
+                        blend(idx, 176, 190, 197, int(max(0.0, min(1.0, 1.0 - ed)) * 255))
+
+                # 3. Chromium wheel
+                dx, dy = px - cx, py - cy
+                r = math.hypot(dx, dy)
+                if r < r_outer + 1.0:
+                    wa = int(max(0.0, min(1.0, r_outer + 0.5 - r)) * 255)
+                    if r > r_ring - 0.5:
+                        ratio = min(1.0, max(-1.0, r_ring / max(r, r_ring)))
+                        eff = (math.degrees(math.atan2(dy, dx) - math.acos(ratio)) + 90.0) % 360.0
+                        if eff < 120.0:
+                            col = (166, 200, 255)  # Bottom-right ice blue
+                        elif eff < 240.0:
+                            col = (102, 157, 246)  # Bottom-left sky blue
+                        else:
+                            col = (51, 103, 214)   # Top deep Chromium blue
+                        blend(idx, col[0], col[1], col[2], wa)
+
+                    # White inner ring
+                    if r < r_ring + 0.8:
+                        ra = int(max(0.0, min(1.0, r_ring + 0.5 - r)) * 255)
+                        blend(idx, 255, 255, 255, ra)
+
+                    # Blue center circle
+                    if r < r_core + 0.8:
+                        ca = int(max(0.0, min(1.0, r_core + 0.5 - r)) * 255)
+                        blend(idx, 26, 115, 232, ca)
+
+                    # Bold white 'S'
+                    if r < r_core:
+                        sd = dist_s(px, py) - 2.1
+                        if sd < 1.0:
+                            blend(idx, 255, 255, 255, int(max(0.0, min(1.0, 1.0 - sd)) * 255))
+
+    return _encode_png_rgba(size, size, buf)
+
+
+def get_store_icon_png():
+    if "store_png" not in _PNG_CACHE:
+        png = _rasterize_svg_via_tool(STORE_ICON_SVG.encode("utf-8"), 192)
+        if not png:
+            png = _render_store_icon_png_pure(192)
+        _PNG_CACHE["store_png"] = png
+    return _PNG_CACHE["store_png"]
+
+
+def render_fallback_app_png(name, size=192):
+    key = f"fb:{name.lower()}"
+    if key in _PNG_CACHE:
+        return _PNG_CACHE[key]
+    palette = [
+        (104, 159, 56), (25, 118, 210), (0, 137, 123),
+        (245, 124, 0), (123, 31, 162), (194, 24, 91),
+    ]
+    r0, g0, b0 = palette[int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % len(palette)]
+    letter = (name.strip()[:1] or "S").upper()
+    svg = (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">'
+        f'<rect x="12" y="12" width="168" height="168" rx="34" fill="rgb({r0},{g0},{b0})"/>'
+        f'<text x="96" y="126" text-anchor="middle" font-family="Roboto, Arial, sans-serif" '
+        f'font-weight="700" font-size="94" fill="#FFFFFF">{letter}</text></svg>'
+    ).encode("utf-8")
+    png = _rasterize_svg_via_tool(svg, size)
+    if not png:
+        # Clean rounded-tile PNG fallback without external tools
+        buf = bytearray(size * size * 4)
+        half = size / 2.0
+        lim = half - size * 0.06
+        rad = size * 0.18
+        for y in range(size):
+            for x in range(size):
+                bx = max(abs(x + 0.5 - half) - (lim - rad), 0.0)
+                by = max(abs(y + 0.5 - half) - (lim - rad), 0.0)
+                d = math.hypot(bx, by) - rad
+                if d < 1.0:
+                    idx = (y * size + x) * 4
+                    buf[idx] = r0
+                    buf[idx + 1] = g0
+                    buf[idx + 2] = b0
+                    buf[idx + 3] = int(max(0.0, min(1.0, 1.0 - d)) * 255)
+        png = _encode_png_rgba(size, size, buf)
+    _PNG_CACHE[key] = png
+    return png
+
+
+# ==============================================================================
+# APT BACKGROUND QUEUE (LOCK-SAFE WITH LIVE LOGS & REAL EXIT STATUS)
+# ==============================================================================
+apt_lock = threading.Lock()
 apt_queue = []
-install_progress = {"task": "", "pct": "0.0%", "done": True, "pkg": "", "queued": []}
+install_progress = {
+    "task": "",
+    "pct": "0.0%",
+    "done": True,
+    "status": "idle",
+    "pkg": "",
+    "queued": [],
+    "logs": [],
+}
+
+
+def _append_log(line):
+    line = line.rstrip("\r\n")
+    if not line:
+        return
+    with apt_lock:
+        install_progress["logs"].append(line)
+        if len(install_progress["logs"]) > 40:
+            install_progress["logs"] = install_progress["logs"][-40:]
+
+
+def _apt_cache_stale():
+    lists_dir = "/var/lib/apt/lists"
+    try:
+        entries = [os.path.join(lists_dir, f) for f in os.listdir(lists_dir) if f != "lock" and not os.path.isdir(os.path.join(lists_dir, f))]
+        if not entries:
+            return True
+        newest = max(os.path.getmtime(f) for f in entries)
+        return (time.time() - newest) > 3600
+    except Exception:
+        return True
+
+
+def _run_step(cmd, scale_start=0.0, scale_end=100.0):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    for line in iter(proc.stdout.readline, ""):
+        if line.startswith("pmstatus:"):
+            parts = line.split(":")
+            if len(parts) >= 3:
+                try:
+                    raw_pct = float(parts[2])
+                    mapped = scale_start + (raw_pct / 100.0) * (scale_end - scale_start)
+                    with apt_lock:
+                        install_progress["pct"] = f"{mapped:.1f}%"
+                except Exception:
+                    pass
+            if len(parts) >= 4:
+                _append_log(parts[3].strip())
+        elif line.startswith("dlstatus:"):
+            parts = line.split(":")
+            if len(parts) >= 4:
+                _append_log(parts[3].strip())
+        else:
+            _append_log(line)
+    return proc.wait()
+
 
 def apt_worker():
-    global install_progress, apt_queue
     while True:
-        if apt_queue:
-            task_name, pkg, cmd = apt_queue.pop(0)
-            install_progress = {"task": task_name, "pct": "0.0%", "done": False, "pkg": pkg, "queued": [q[1] for q in apt_queue]}
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1)
-            for line in iter(proc.stdout.readline, ''):
-                if line.startswith("pmstatus:"):
-                    parts = line.split(":")
-                    if len(parts) >= 3:
-                        try: install_progress["pct"] = f"{float(parts[2]):.1f}%"
-                        except: pass
-            install_progress["pct"] = "100.0%"
+        item = None
+        with apt_lock:
+            if apt_queue:
+                item = apt_queue.pop(0)
+                install_progress.update({
+                    "task": item["task"],
+                    "pct": "2.0%",
+                    "done": False,
+                    "status": "running",
+                    "pkg": item["pkg"],
+                    "queued": [q["pkg"] for q in apt_queue],
+                    "logs": [f"==> {item['task']}"],
+                })
+        if not item:
+            time.sleep(0.4)
+            continue
+
+        rc = 0
+        try:
+            steps = item["steps"]
+            if item.get("update_if_stale") and _apt_cache_stale():
+                steps = [
+                    (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 2.0, 20.0),
+                    *[(c, 20.0, 99.0) for c, _, _ in steps],
+                ]
+            for cmd, s0, s1 in steps:
+                rc = _run_step(cmd, s0, s1)
+                if rc != 0:
+                    break
+        except Exception as e:
+            _append_log(f"ERROR: {e}")
+            rc = 1
+
+        with apt_lock:
+            install_progress["pct"] = "100.0%" if rc == 0 else install_progress["pct"]
             install_progress["done"] = True
-            install_progress["pkg"] = ""
-        else: time.sleep(0.5)
+            install_progress["status"] = "ok" if rc == 0 else "error"
+            install_progress["queued"] = [q["pkg"] for q in apt_queue]
+            if rc != 0:
+                install_progress["logs"].append(f"[!] Task failed with exit code {rc}")
+            else:
+                install_progress["logs"].append("[+] Completed successfully.")
+
 
 threading.Thread(target=apt_worker, daemon=True).start()
 
-def queue_apt_task(task_name, pkg, cmd):
-    if install_progress.get("pkg") == pkg or any(q[1] == pkg for q in apt_queue): return
-    apt_queue.append((task_name, pkg, cmd))
 
-def encode_bin(binary): return base64.urlsafe_b64encode(binary.encode()).decode()
-def decode_bin(b64): return base64.urlsafe_b64decode(b64.encode()).decode()
-def get_deterministic_port(binary): return int(hashlib.md5(binary.encode()).hexdigest()[:4], 16) % 50000 + 10000
+def queue_apt_task(task_name, pkg, steps, update_if_stale=False):
+    with apt_lock:
+        if (not install_progress["done"] and install_progress.get("pkg") == pkg) or any(q["pkg"] == pkg for q in apt_queue):
+            return False
+        apt_queue.append({
+            "task": task_name,
+            "pkg": pkg,
+            "steps": steps,
+            "update_if_stale": update_if_stale,
+        })
+        install_progress["queued"] = [q["pkg"] for q in apt_queue]
+        return True
+
+
+# ==============================================================================
+# DESKTOP APP REGISTRY, ICON RESOLVER & LAUNCHER
+# ==============================================================================
+_APP_CACHE = {"ts": 0.0, "apps": [], "by_id": {}}
+
+
+def get_deterministic_port(app_id):
+    # Strictly inside 18001..18999 to match superos-api.conf iptables REDIRECT (18000:18999)
+    return 18001 + (int(hashlib.md5(app_id.encode()).hexdigest()[:8], 16) % 999)
+
+
+def _strip_field_codes(tokens):
+    cleaned = []
+    for tok in tokens:
+        if tok in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%i", "%c", "%k", "%v", "%m"):
+            continue
+        cleaned.append(tok.replace("%U", "").replace("%u", "").replace("%F", "").replace("%f", ""))
+    return [t for t in cleaned if t]
+
+
+def _classify_category(cats_raw):
+    c = cats_raw.lower()
+    if "game" in c:
+        return "Games"
+    if any(k in c for k in ("audiovideo", "audio", "video", "music", "player")):
+        return "Multimedia"
+    if any(k in c for k in ("network", "webbrowser", "email", "chat")):
+        return "Internet"
+    if any(k in c for k in ("graphics", "2dgraphics", "3dgraphics", "photography")):
+        return "Graphics"
+    if any(k in c for k in ("office", "spreadsheet", "wordprocessor", "publishing")):
+        return "Office"
+    if any(k in c for k in ("development", "ide", "programming")):
+        return "Development"
+    return "Tools"
+
+
+def parse_desktop_file(filepath):
+    in_entry = False
+    data = {}
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("["):
+                    if line == "[Desktop Entry]":
+                        in_entry = True
+                    elif in_entry:
+                        break
+                    continue
+                if not in_entry or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k not in data:
+                    data[k] = v.strip()
+    except Exception:
+        return None
+
+    if data.get("Type", "Application") != "Application":
+        return None
+    if data.get("NoDisplay", "").lower() == "true" or data.get("Hidden", "").lower() == "true":
+        return None
+    name = data.get("Name", "").strip()
+    exec_raw = data.get("Exec", "").strip()
+    if not name or not exec_raw:
+        return None
+
+    try:
+        tokens = _strip_field_codes(shlex.split(exec_raw))
+    except Exception:
+        tokens = _strip_field_codes(exec_raw.split())
+    if not tokens or tokens[0] == "sommelier-run":
+        return None
+
+    base_name = os.path.basename(filepath)
+    app_id = os.path.splitext(base_name)[0].lower()
+    # Keep URL-safe ID
+    app_id = "".join(ch if (ch.isalnum() or ch in "._-") else "_" for ch in app_id)
+
+    return {
+        "id": app_id,
+        "name": name,
+        "comment": data.get("Comment", data.get("GenericName", "")).strip(),
+        "exec_tokens": tokens,
+        "binary": tokens[0],
+        "path": data.get("Path", "").strip(),
+        "terminal": data.get("Terminal", "").lower() == "true",
+        "icon_name": data.get("Icon", "").strip(),
+        "category": _classify_category(data.get("Categories", "")),
+        "port": get_deterministic_port(app_id),
+        "desktop_file": filepath,
+    }
+
+
+def get_installed_apps(force=False):
+    now = time.monotonic()
+    if not force and (now - _APP_CACHE["ts"]) < 3.0 and _APP_CACHE["apps"]:
+        return _APP_CACHE["apps"]
+
+    search_globs = [
+        "/usr/share/applications/*.desktop",
+        "/usr/local/share/applications/*.desktop",
+        "/var/lib/flatpak/exports/share/applications/*.desktop",
+        "/home/chronos/.local/share/applications/*.desktop",
+    ]
+    by_id = {}
+    for pattern in search_globs:
+        for path in glob.glob(pattern):
+            entry = parse_desktop_file(path)
+            if entry:
+                by_id[entry["id"]] = entry
+
+    apps = sorted(by_id.values(), key=lambda x: x["name"].lower())
+    _APP_CACHE["ts"] = now
+    _APP_CACHE["apps"] = apps
+    _APP_CACHE["by_id"] = by_id
+    return apps
+
+
+def get_app_by_id(app_id):
+    get_installed_apps()
+    return _APP_CACHE["by_id"].get(app_id)
+
 
 def find_icon_path(icon_name):
-    if not icon_name: return None
-    if icon_name.startswith('/'): return icon_name if os.path.exists(icon_name) else None
-    search_dirs = ["/usr/share/icons/hicolor/48x48/apps", "/usr/share/icons/hicolor/scalable/apps", "/usr/share/icons/Papirus/48x48/apps", "/usr/share/pixmaps"]
+    if not icon_name:
+        return None
+    if icon_name.startswith("/"):
+        return icon_name if os.path.isfile(icon_name) else None
+
+    search_dirs = [
+        "/usr/share/icons/hicolor/256x256/apps",
+        "/usr/share/icons/hicolor/128x128/apps",
+        "/usr/share/icons/hicolor/96x96/apps",
+        "/usr/share/icons/hicolor/64x64/apps",
+        "/usr/share/icons/hicolor/48x48/apps",
+        "/usr/share/icons/hicolor/scalable/apps",
+        "/usr/share/icons/Papirus/64x64/apps",
+        "/usr/share/icons/Papirus/48x48/apps",
+        "/usr/share/icons/Adwaita/48x48/apps",
+        "/usr/share/icons/Adwaita/scalable/apps",
+        "/usr/share/pixmaps",
+        "/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps",
+        "/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps",
+        "/home/chronos/.local/share/icons/hicolor/128x128/apps",
+    ]
     for d in search_dirs:
-        for ext in ['.png', '.svg', '.xpm', '']:
+        if not os.path.isdir(d):
+            continue
+        for ext in (".png", ".svg", ""):
             p = os.path.join(d, icon_name + ext)
-            if os.path.exists(p) and not os.path.isdir(p): return p
+            if os.path.isfile(p):
+                return p
     return None
 
-def get_icon_data_uri(app_name, icon_name=None):
-    path = find_icon_path(icon_name) if icon_name else find_icon_path(app_name)
-    if path and path.endswith('.png'):
-        with open(path, 'rb') as f: return f"data:image/png;base64,{base64.b64encode(f.read()).decode('utf-8')}"
-    elif path and path.endswith('.svg'):
-        with open(path, 'r', encoding='utf-8', errors='ignore') as f: return f"data:image/svg+xml;base64,{base64.b64encode(f.read().encode('utf-8')).decode('utf-8')}"
-    letter = app_name[0].upper() if app_name else 'S'
-    svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="100" height="100" rx="20" fill="{C_PRIMARY}"/><text x="50" y="68" font-size="50" fill="{C_BG}" font-family="sans-serif" font-weight="bold" text-anchor="middle">{letter}</text></svg>'
-    return f"data:image/svg+xml;base64,{base64.b64encode(svg.encode('utf-8')).decode('utf-8')}"
 
-def launch_application(binary):
-    subprocess.Popen(["super", binary], env=os.environ.copy(), start_new_session=True)
+def get_app_icon_bytes(app, force_png=False):
+    path = find_icon_path(app["icon_name"]) if app else None
+    if path:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+            if path.endswith(".png") or raw.startswith(b"\x89PNG"):
+                return raw, "image/png"
+            if path.endswith(".svg") or b"<svg" in raw[:300].lower():
+                if force_png:
+                    png = _rasterize_svg_via_tool(raw, 192)
+                    if png:
+                        return png, "image/png"
+                else:
+                    return raw, "image/svg+xml"
+        except Exception:
+            pass
+    name = app["name"] if app else "App"
+    return render_fallback_app_png(name, 192), "image/png"
 
-class HubHandler(http.server.SimpleHTTPRequestHandler):
-    def log_message(self, format, *args): pass
-    
-    def get_installed_apps(self):
-        apps = []
-        for file in glob.glob("/usr/share/applications/*.desktop"):
-            with open(file, 'r', encoding='utf-8', errors='ignore') as f:
-                content = f.read()
-                if "NoDisplay=true" in content: continue
-                name_line = [l for l in content.split('\n') if l.startswith('Name=')]
-                exec_line = [l for l in content.split('\n') if l.startswith('Exec=')]
-                icon_line = [l for l in content.split('\n') if l.startswith('Icon=')]
-                
-                if name_line and exec_line:
-                    name = name_line[0].split('=')[1].strip()
-                    binary = exec_line[0].split('=')[1].split()[0].replace('%U', '').replace('%f', '').strip()
-                    icon = icon_line[0].split('=')[1].strip() if icon_line else ""
-                    if binary and binary != "sommelier-run":
-                        apps.append({"name": name, "binary": binary, "icon_name": icon, "port": get_deterministic_port(binary), "b64": encode_bin(binary)})
-        return sorted(apps, key=lambda x: x['name'].lower())
+
+def resolve_debian_package(app):
+    candidates = []
+    if app.get("desktop_file"):
+        candidates.append(app["desktop_file"])
+    binary = app.get("binary", "")
+    resolved = shutil.which(binary) if binary and not binary.startswith("/") else binary
+    if resolved and os.path.exists(resolved):
+        candidates.append(resolved)
+
+    for target in candidates:
+        try:
+            res = subprocess.run(["dpkg", "-S", target], capture_output=True, text=True, timeout=5)
+            if res.returncode == 0 and ":" in res.stdout:
+                return res.stdout.split(":", 1)[0].split(",")[0].strip()
+        except Exception:
+            pass
+    return os.path.basename(binary) or app["id"]
+
+
+def launch_application(app):
+    tokens = list(app["exec_tokens"])
+    env = os.environ.copy()
+
+    # Unwrap leading `env KEY=VAL ... cmd` so `super` recognizes `steam` etc.
+    if tokens and os.path.basename(tokens[0]) == "env":
+        idx = 1
+        while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+            k, v = tokens[idx].split("=", 1)
+            env[k] = v
+            idx += 1
+        if idx < len(tokens):
+            tokens = tokens[idx:]
+
+    if app.get("terminal"):
+        term = shutil.which("xfce4-terminal") or shutil.which("x-terminal-emulator") or shutil.which("xterm")
+        if term:
+            tokens = [term, "-e", shlex.join(tokens)]
+
+    cwd = app.get("path") if app.get("path") and os.path.isdir(app["path"]) else "/home/chronos"
+    cmd = ["/usr/local/bin/super", *tokens]
+    try:
+        logf = open("/tmp/super-bridge.log", "a")
+        logf.write(f"[{time.strftime('%H:%M:%S')}] Launch {app['name']}: {shlex.join(cmd)}\n")
+        logf.flush()
+        subprocess.Popen(cmd, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
+        return True
+    except Exception as e:
+        print(f"Launch error for {app['name']}: {e}", flush=True)
+        return False
+
+
+def load_shortcuts():
+    try:
+        with open(SHORTCUTS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, list):
+                return data
+    except Exception:
+        pass
+    return []
+
+
+def save_shortcuts(items):
+    with open(SHORTCUTS_FILE, "w", encoding="utf-8") as f:
+        json.dump(items, f, indent=2)
+
+
+# ==============================================================================
+# HTML TEMPLATES (CLASSIC PRE-ANDROID 7 GOOGLE PLAY STORE AESTHETIC)
+# ==============================================================================
+SW_JS = """
+self.addEventListener('install', (e) => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('fetch', (e) => {
+  e.respondWith(fetch(e.request).catch(() => new Response('Offline', {status: 503})));
+});
+"""
+
+STORE_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ChromiumOS Super Store</title>
+<link rel="icon" type="image/png" href="/store-icon.png">
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#689F38">
+<style>
+  :root {
+    --play-green: #689F38;
+    --play-green-dark: #558B2F;
+    --play-green-btn: #689F38;
+    --play-teal: #00897B;
+    --play-blue: #1976D2;
+    --play-red: #D32F2F;
+    --canvas: #EEEEEE;
+    --card: #FFFFFF;
+    --text: #212121;
+    --muted: #757575;
+    --divider: #E0E0E0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--canvas);
+    color: var(--text);
+    font-family: Roboto, "Segoe UI", Helvetica, Arial, sans-serif;
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    overflow: hidden;
+  }
+
+  /* Classic Play Green Top Bar */
+  .topbar {
+    background: var(--play-green);
+    color: #fff;
+    height: 60px;
+    padding: 0 20px;
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    box-shadow: 0 2px 4px rgba(0,0,0,0.22);
+    z-index: 20;
+    flex-shrink: 0;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 224px;
+    flex-shrink: 0;
+    cursor: pointer;
+  }
+  .brand img { width: 34px; height: 34px; }
+  .brand-title { font-size: 17px; font-weight: 500; letter-spacing: 0.1px; line-height: 1.1; }
+  .brand-sub { font-size: 11px; opacity: 0.88; font-weight: 400; }
+
+  .search-wrap {
+    flex: 1;
+    max-width: 620px;
+    display: flex;
+    background: #fff;
+    border-radius: 2px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+    overflow: hidden;
+  }
+  .search-wrap input {
+    flex: 1;
+    border: none;
+    outline: none;
+    padding: 10px 14px;
+    font-size: 14px;
+    color: var(--text);
+  }
+  .search-btn {
+    background: #4285F4;
+    color: #fff;
+    border: none;
+    padding: 0 18px;
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .search-btn:hover { background: #3367D6; }
+
+  .top-actions { margin-left: auto; display: flex; gap: 8px; }
+  .top-btn {
+    background: rgba(255,255,255,0.16);
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.28);
+    border-radius: 2px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    text-transform: uppercase;
+    cursor: pointer;
+  }
+  .top-btn:hover { background: rgba(255,255,255,0.26); }
+
+  /* Main Layout: Classic Play Left Rail + Content */
+  .shell { display: flex; flex: 1; overflow: hidden; }
+  .rail {
+    width: 224px;
+    background: #FAFAFA;
+    border-right: 1px solid var(--divider);
+    display: flex;
+    flex-direction: column;
+    padding: 10px 0;
+    flex-shrink: 0;
+    overflow-y: auto;
+  }
+  .rail-item {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 13px 20px;
+    font-size: 14px;
+    font-weight: 500;
+    color: #424242;
+    cursor: pointer;
+    border-left: 4px solid transparent;
+    transition: background 0.12s;
+  }
+  .rail-item:hover { background: #EEEEEE; }
+  .rail-item.active {
+    background: #FFFFFF;
+    color: var(--play-green-dark);
+    border-left-color: var(--play-green);
+    font-weight: 600;
+  }
+  .rail-item.active.blue { color: var(--play-blue); border-left-color: var(--play-blue); }
+  .rail-item.active.teal { color: var(--play-teal); border-left-color: var(--play-teal); }
+  .rail-sep { height: 1px; background: var(--divider); margin: 10px 16px; }
+  .rail-badge {
+    margin-left: auto;
+    background: var(--play-green);
+    color: #fff;
+    border-radius: 10px;
+    padding: 1px 7px;
+    font-size: 11px;
+    font-weight: 600;
+  }
+  .rail-footer {
+    margin-top: auto;
+    padding: 14px 20px;
+    font-size: 11px;
+    color: var(--muted);
+    border-top: 1px solid var(--divider);
+  }
+
+  /* Sub-Header Category Strip */
+  .main-col { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+  .subbar {
+    background: #FFFFFF;
+    border-bottom: 1px solid var(--divider);
+    padding: 0 28px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    flex-shrink: 0;
+  }
+  .cat-tab {
+    padding: 12px 14px;
+    font-size: 13px;
+    font-weight: 500;
+    text-transform: uppercase;
+    color: var(--muted);
+    cursor: pointer;
+    border-bottom: 3px solid transparent;
+  }
+  .cat-tab:hover { color: var(--text); }
+  .cat-tab.active { color: var(--play-green-dark); border-bottom-color: var(--play-green); }
+
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 22px 28px 90px 28px;
+  }
+
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin: 0 0 14px 0;
+  }
+  .section-title { font-size: 20px; font-weight: 400; color: #333; margin: 0; }
+  .section-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+
+  /* Classic Pre-Nougat Play Store Cards */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(186px, 1fr));
+    gap: 14px;
+  }
+  .grid.wide {
+    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  }
+  .card {
+    background: var(--card);
+    border-radius: 2px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.16);
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    transition: box-shadow 0.15s;
+    position: relative;
+  }
+  .card:hover { box-shadow: 0 3px 8px rgba(0,0,0,0.22); }
+  .card-click { cursor: pointer; display: flex; flex-direction: column; flex: 1; }
+  .card-icon-wrap {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 78px;
+    margin-bottom: 10px;
+  }
+  .card-icon { width: 64px; height: 64px; object-fit: contain; }
+  .card-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-meta {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 2px 0 10px 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .card-desc {
+    font-size: 12px;
+    color: #616161;
+    line-height: 1.4;
+    margin-bottom: 12px;
+    flex: 1;
+  }
+  .card-actions { display: flex; gap: 6px; margin-top: auto; }
+
+  .btn {
+    border: none;
+    border-radius: 2px;
+    padding: 7px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.3px;
+    cursor: pointer;
+    transition: background 0.12s;
+  }
+  .btn-play { background: var(--play-green-btn); color: #fff; flex: 1; }
+  .btn-play:hover { background: var(--play-green-dark); }
+  .btn-blue { background: var(--play-blue); color: #fff; }
+  .btn-blue:hover { background: #1565C0; }
+  .btn-flat { background: #F5F5F5; color: #424242; border: 1px solid #DCDCDC; }
+  .btn-flat:hover { background: #EAEAEA; }
+  .btn-danger { background: #fff; color: var(--play-red); border: 1px solid #EF9A9A; }
+  .btn-danger:hover { background: #FFEBEE; }
+
+  .star-btn {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    background: none;
+    border: none;
+    font-size: 17px;
+    color: #BDBDBD;
+    cursor: pointer;
+    padding: 2px 4px;
+  }
+  .star-btn.pinned { color: #F9A825; }
+  .star-btn:hover { color: #F57F17; }
+
+  /* Updates Panel */
+  .panel {
+    background: #fff;
+    border-radius: 2px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.16);
+    padding: 22px;
+    margin-bottom: 18px;
+  }
+  .pkg-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 0;
+    border-bottom: 1px solid #F0F0F0;
+    font-size: 13px;
+  }
+  .pkg-row:last-child { border-bottom: none; }
+
+  /* App Details Modal */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,0.45);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 50;
+  }
+  .modal-bg.open { display: flex; }
+  .modal {
+    background: #fff;
+    width: 520px;
+    max-width: 92vw;
+    border-radius: 2px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.3);
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    gap: 18px;
+    padding: 22px;
+    border-bottom: 1px solid var(--divider);
+    align-items: center;
+  }
+  .modal-head img { width: 72px; height: 72px; object-fit: contain; }
+  .modal-body { padding: 18px 22px; font-size: 13px; color: #424242; line-height: 1.5; }
+  .modal-cmd {
+    background: #F5F5F5;
+    border: 1px solid #E0E0E0;
+    padding: 8px 10px;
+    font-family: monospace;
+    font-size: 12px;
+    border-radius: 2px;
+    word-break: break-all;
+    margin-top: 10px;
+  }
+  .modal-foot {
+    padding: 14px 22px;
+    background: #FAFAFA;
+    border-top: 1px solid var(--divider);
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  /* Live APT Progress Bar + Log Drawer */
+  #task-box {
+    position: fixed;
+    bottom: 18px;
+    right: 22px;
+    width: 390px;
+    max-width: 92vw;
+    background: #fff;
+    border-radius: 2px;
+    box-shadow: 0 4px 16px rgba(0,0,0,0.28);
+    border-top: 3px solid var(--play-green);
+    padding: 14px 16px;
+    display: none;
+    z-index: 60;
+  }
+  #task-box.error { border-top-color: var(--play-red); }
+  .prog-track { width: 100%; height: 5px; background: #E0E0E0; margin: 10px 0 8px 0; overflow: hidden; }
+  .prog-fill { height: 100%; width: 0%; background: var(--play-green); transition: width 0.25s; }
+  #task-box.error .prog-fill { background: var(--play-red); }
+  .log-box {
+    margin-top: 8px;
+    background: #212121;
+    color: #E0E0E0;
+    font-family: monospace;
+    font-size: 11px;
+    padding: 8px;
+    max-height: 140px;
+    overflow-y: auto;
+    border-radius: 2px;
+    display: none;
+    white-space: pre-wrap;
+  }
+  .empty { text-align: center; color: var(--muted); padding: 48px 16px; font-size: 14px; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand" onclick="switchView('apps')">
+    <img src="/store-icon.png" alt="Store">
+    <div>
+      <div class="brand-title">ChromiumOS Super</div>
+      <div class="brand-sub">App Store &amp; Launcher</div>
+    </div>
+  </div>
+  <div class="search-wrap">
+    <input id="search-input" type="text" placeholder="Search installed apps or Debian packages..." onkeydown="onSearchKey(event)" oninput="onSearchInput()">
+    <button class="search-btn" onclick="triggerSearch()">SEARCH</button>
+  </div>
+  <div class="top-actions">
+    <button id="install-store-btn" class="top-btn" style="display:none;" onclick="installStorePWA()">Pin Store</button>
+    <button class="top-btn" onclick="pinShortcutsDrawer()">Pin Shortcuts</button>
+  </div>
+</div>
+
+<div class="shell">
+  <div class="rail">
+    <div class="rail-item active" id="nav-apps" onclick="switchView('apps')">
+      <span>Apps</span><span class="rail-badge" id="badge-apps">0</span>
+    </div>
+    <div class="rail-item" id="nav-games" onclick="switchView('games')">
+      <span>Games</span>
+    </div>
+    <div class="rail-item" id="nav-discover" onclick="switchView('discover')">
+      <span>Discover</span>
+    </div>
+    <div class="rail-sep"></div>
+    <div class="rail-item" id="nav-shortcuts" onclick="switchView('shortcuts')">
+      <span>Desktop Shortcuts</span>
+    </div>
+    <div class="rail-item" id="nav-updates" onclick="switchView('updates')">
+      <span>My Apps &amp; Updates</span><span class="rail-badge" id="badge-updates" style="display:none;background:#00897B;">0</span>
+    </div>
+    <div class="rail-footer">
+      <b>ChromiumOS Super</b><br>
+      Host: <span id="host-ver">...</span>
+    </div>
+  </div>
+
+  <div class="main-col">
+    <div class="subbar" id="subbar"></div>
+    <div class="content" id="content">
+      <div class="empty">Loading ChromiumOS Super Store...</div>
+    </div>
+  </div>
+</div>
+
+<!-- App Detail Modal -->
+<div class="modal-bg" id="modal-bg" onclick="if(event.target===this) closeModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <img id="m-icon" src="" alt="">
+      <div style="min-width:0;flex:1;">
+        <div id="m-name" style="font-size:20px;font-weight:500;"></div>
+        <div id="m-cat" style="font-size:12px;color:#689F38;font-weight:500;margin-top:3px;"></div>
+        <div id="m-pkg" style="font-size:12px;color:#757575;margin-top:2px;"></div>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div id="m-desc"></div>
+      <div class="modal-cmd" id="m-cmd"></div>
+    </div>
+    <div class="modal-foot" id="m-foot"></div>
+  </div>
+</div>
+
+<!-- Live APT Task Progress -->
+<div id="task-box">
+  <div style="display:flex;justify-content:space-between;align-items:center;">
+    <b id="t-title" style="font-size:13px;">Working...</b>
+    <span id="t-pct" style="font-size:12px;color:#689F38;font-weight:600;">0%</span>
+  </div>
+  <div class="prog-track"><div class="prog-fill" id="t-fill"></div></div>
+  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#757575;">
+    <span id="t-queue"></span>
+    <div>
+      <button class="btn btn-flat" style="padding:3px 7px;font-size:10px;" onclick="toggleLogs()">Details</button>
+      <button id="t-close" class="btn btn-flat" style="padding:3px 7px;font-size:10px;display:none;" onclick="hideTaskBox()">Dismiss</button>
+    </div>
+  </div>
+  <div class="log-box" id="t-logs"></div>
+</div>
+
+<script>
+let allApps = [];
+let featured = [];
+let shortcuts = [];
+let upgradable = [];
+let hostVersion = "unknown";
+let currentView = "apps";
+let currentCat = "All";
+let searchResults = null;
+let deferredStorePrompt = null;
+let lastProgressDone = true;
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('/sw.js').catch(() => {});
+}
+
+window.addEventListener('beforeinstallprompt', (e) => {
+  e.preventDefault();
+  deferredStorePrompt = e;
+  document.getElementById('install-store-btn').style.display = 'inline-block';
+});
+
+async function installStorePWA() {
+  if (!deferredStorePrompt) return;
+  deferredStorePrompt.prompt();
+  await deferredStorePrompt.userChoice;
+  deferredStorePrompt = null;
+  document.getElementById('install-store-btn').style.display = 'none';
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));
+}
+
+async function init() {
+  await Promise.all([refreshApps(), refreshShortcuts(), refreshFeatured(), refreshUpgradable()]);
+  render();
+}
+
+async function refreshApps() {
+  const res = await fetch('/api/apps');
+  allApps = await res.json();
+  document.getElementById('badge-apps').innerText = allApps.length;
+}
+
+async function refreshShortcuts() {
+  const res = await fetch('/api/shortcuts');
+  shortcuts = await res.json();
+}
+
+async function refreshFeatured() {
+  const res = await fetch('/api/featured');
+  featured = await res.json();
+}
+
+async function refreshUpgradable() {
+  try {
+    const res = await fetch('/api/upgradable');
+    const data = await res.json();
+    upgradable = data.packages || [];
+    hostVersion = data.host_version || 'unknown';
+    document.getElementById('host-ver').innerText = hostVersion;
+    const b = document.getElementById('badge-updates');
+    if (upgradable.length > 0) {
+      b.style.display = 'inline-block';
+      b.innerText = upgradable.length;
+    } else {
+      b.style.display = 'none';
+    }
+  } catch (e) {}
+}
+
+function switchView(view) {
+  currentView = view;
+  currentCat = "All";
+  if (view !== 'discover') searchResults = null;
+  document.querySelectorAll('.rail-item').forEach(el => el.classList.remove('active', 'blue', 'teal'));
+  const nav = document.getElementById('nav-' + view);
+  if (nav) {
+    nav.classList.add('active');
+    if (view === 'shortcuts') nav.classList.add('blue');
+    if (view === 'updates') nav.classList.add('teal');
+  }
+  render();
+}
+
+function onSearchInput() {
+  if (currentView === 'apps' || currentView === 'games' || currentView === 'shortcuts') {
+    render();
+  }
+}
+
+function onSearchKey(e) {
+  if (e.key === 'Enter') triggerSearch();
+}
+
+async function triggerSearch() {
+  const q = document.getElementById('search-input').value.trim();
+  if (!q) { searchResults = null; render(); return; }
+  if (currentView === 'apps' || currentView === 'games' || currentView === 'shortcuts') {
+    render();
+    return;
+  }
+  currentView = 'discover';
+  switchView('discover');
+  const content = document.getElementById('content');
+  content.innerHTML = '<div class="empty">Searching Debian repositories for "' + esc(q) + '"...</div>';
+  const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+  searchResults = await res.json();
+  render();
+}
+
+function renderSubbar(tabs) {
+  const sb = document.getElementById('subbar');
+  if (!tabs || !tabs.length) {
+    sb.style.display = 'none';
+    return;
+  }
+  sb.style.display = 'flex';
+  sb.innerHTML = tabs.map(t =>
+    `<div class="cat-tab ${currentCat===t?'active':''}" onclick="currentCat='${esc(t)}';render()">${esc(t)}</div>`
+  ).join('');
+}
+
+function render() {
+  const q = document.getElementById('search-input').value.trim().toLowerCase();
+  const content = document.getElementById('content');
+
+  if (currentView === 'apps') {
+    const cats = ['All', ...Array.from(new Set(allApps.map(a => a.category))).sort()];
+    renderSubbar(cats);
+    let list = allApps.filter(a => (currentCat === 'All' || a.category === currentCat));
+    if (q) list = list.filter(a => a.name.toLowerCase().includes(q) || a.binary.toLowerCase().includes(q));
+    content.innerHTML = `
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Installed Apps</h2>
+          <div class="section-sub">${list.length} applications available in ChromiumOS Super</div>
+        </div>
+        <button class="btn btn-flat" onclick="refreshApps().then(render)">Refresh</button>
+      </div>
+      ${list.length ? `<div class="grid">${list.map(appCard).join('')}</div>` : '<div class="empty">No matching installed apps. Try Discover to install packages.</div>'}
+    `;
+  } else if (currentView === 'games') {
+    renderSubbar([]);
+    let list = allApps.filter(a => a.category === 'Games' || a.name.toLowerCase().includes('steam'));
+    if (q) list = list.filter(a => a.name.toLowerCase().includes(q));
+    const gamePicks = featured.filter(f => f.cat === 'Games');
+    content.innerHTML = `
+      <div class="section-head">
+        <div><h2 class="section-title">Installed Games &amp; Launchers</h2></div>
+      </div>
+      ${list.length ? `<div class="grid" style="margin-bottom:26px;">${list.map(appCard).join('')}</div>` : '<div class="panel" style="color:#757575;">No games detected yet. Install Steam or pick a launcher below.</div>'}
+      <div class="section-head"><h2 class="section-title">Discover Games</h2></div>
+      <div class="grid wide">${gamePicks.map(pkgCard).join('')}</div>
+    `;
+  } else if (currentView === 'discover') {
+    renderSubbar([]);
+    if (searchResults !== null) {
+      content.innerHTML = `
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Search Results</h2>
+            <div class="section-sub">${searchResults.length} Debian packages found</div>
+          </div>
+          <button class="btn btn-flat" onclick="searchResults=null;document.getElementById('search-input').value='';render()">Back to Top Picks</button>
+        </div>
+        ${searchResults.length ? `<div class="grid wide">${searchResults.map(pkgCard).join('')}</div>` : '<div class="empty">No packages matched your search.</div>'}
+      `;
+    } else {
+      content.innerHTML = `
+        <div class="section-head">
+          <div>
+            <h2 class="section-title">Top Apps for ChromiumOS Super</h2>
+            <div class="section-sub">Or type any Debian package name in the green bar above and press Enter</div>
+          </div>
+        </div>
+        <div class="grid wide">${featured.map(pkgCard).join('')}</div>
+      `;
+    }
+  } else if (currentView === 'shortcuts') {
+    renderSubbar([]);
+    let list = shortcuts.map(id => allApps.find(a => a.id === id)).filter(Boolean);
+    if (q) list = list.filter(a => a.name.toLowerCase().includes(q));
+    content.innerHTML = `
+      <div class="section-head">
+        <div>
+          <h2 class="section-title">Desktop Shortcuts</h2>
+          <div class="section-sub">Star any app to add it here, or click "Pin Shortcuts" above to dock this quick-launch drawer on ChromeOS</div>
+        </div>
+        <button class="btn btn-blue" onclick="pinShortcutsDrawer()">Pin Drawer to Shelf</button>
+      </div>
+      ${list.length ? `<div class="grid">${list.map(appCard).join('')}</div>` : '<div class="empty">No shortcuts pinned yet. Click the ★ icon on any app in Apps to add it here.</div>'}
+    `;
+  } else if (currentView === 'updates') {
+    renderSubbar([]);
+    content.innerHTML = `
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
+          <div>
+            <h2 style="margin:0 0 4px 0;font-weight:500;">Debian App &amp; System Updates</h2>
+            <div style="font-size:13px;color:#757575;">${upgradable.length} package update(s) currently available</div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-flat" onclick="refreshUpgradable().then(render)">Check Again</button>
+            <button class="btn btn-play" onclick="runUpdateAll()">Update All</button>
+          </div>
+        </div>
+        ${upgradable.length ? `<div style="margin-top:16px;">${upgradable.map(u => `<div class="pkg-row"><b>${esc(u.name)}</b><span style="color:#757575;font-family:monospace;">${esc(u.version)}</span></div>`).join('')}</div>` : '<div style="margin-top:16px;color:#689F38;font-size:13px;">All installed Debian packages are up to date.</div>'}
+      </div>
+      <div class="panel">
+        <h3 style="margin:0 0 6px 0;font-weight:500;">ChromiumOS Super Host OTA</h3>
+        <div style="font-size:13px;color:#616161;line-height:1.5;">
+          Installed host layer version: <b>${esc(hostVersion)}</b><br>
+          To pull host/tooling updates from GitHub without touching Debian apps or files, run <code>update-superos</code> in Crosh.
+        </div>
+      </div>
+    `;
+  }
+}
+
+function appCard(app) {
+  const isPinned = shortcuts.includes(app.id);
+  return `
+    <div class="card">
+      <button class="star-btn ${isPinned?'pinned':''}" title="${isPinned?'Remove from Desktop Shortcuts':'Add to Desktop Shortcuts'}" onclick="toggleShortcut('${esc(app.id)}')">${isPinned?'★':'☆'}</button>
+      <div class="card-click" onclick="openModal('${esc(app.id)}')">
+        <div class="card-icon-wrap">
+          <img class="card-icon" src="/api/icon/${encodeURIComponent(app.id)}" alt="">
+        </div>
+        <div class="card-title" title="${esc(app.name)}">${esc(app.name)}</div>
+        <div class="card-meta">${esc(app.category)}</div>
+      </div>
+      <div class="card-actions">
+        <button class="btn btn-play" onclick="launchApp('${esc(app.id)}')">Open</button>
+        <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
+      </div>
+    </div>
+  `;
+}
+
+function pkgCard(pkg) {
+  const title = pkg.title || pkg.name;
+  const installed = pkg.installed;
+  return `
+    <div class="card">
+      <div class="card-title" style="font-size:15px;">${esc(title)}</div>
+      <div class="card-meta">${esc(pkg.name)}${pkg.cat ? ' • ' + esc(pkg.cat) : ''}</div>
+      <div class="card-desc">${esc(pkg.desc || 'Debian repository package')}</div>
+      <div class="card-actions">
+        ${installed
+          ? `<button class="btn btn-flat" style="flex:1;color:#689F38;" onclick="switchView('apps')">Installed</button>`
+          : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`
+        }
+      </div>
+    </div>
+  `;
+}
+
+function openModal(appId) {
+  const app = allApps.find(a => a.id === appId);
+  if (!app) return;
+  const isPinned = shortcuts.includes(app.id);
+  document.getElementById('m-icon').src = '/api/icon/' + encodeURIComponent(app.id);
+  document.getElementById('m-name').innerText = app.name;
+  document.getElementById('m-cat').innerText = app.category;
+  document.getElementById('m-pkg').innerText = 'App ID: ' + app.id + ' • Shelf Port: ' + app.port;
+  document.getElementById('m-desc').innerText = app.comment || 'Installed Debian application managed by ChromiumOS Super.';
+  document.getElementById('m-cmd').innerText = 'super ' + app.exec_tokens.join(' ');
+  document.getElementById('m-foot').innerHTML = `
+    <button class="btn btn-danger" onclick="removeApp('${esc(app.id)}', '${esc(app.name)}')">Uninstall</button>
+    <button class="btn btn-flat" onclick="toggleShortcut('${esc(app.id)}');openModal('${esc(app.id)}')">${isPinned?'Unstar Shortcut':'Add Shortcut'}</button>
+    <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin to Shelf</button>
+    <button class="btn btn-play" style="flex:0;" onclick="launchApp('${esc(app.id)}');closeModal()">Open</button>
+  `;
+  document.getElementById('modal-bg').classList.add('open');
+}
+
+function closeModal() {
+  document.getElementById('modal-bg').classList.remove('open');
+}
+
+async function toggleShortcut(appId) {
+  if (shortcuts.includes(appId)) shortcuts = shortcuts.filter(x => x !== appId);
+  else shortcuts.push(appId);
+  await fetch('/api/shortcuts', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(shortcuts),
+  });
+  render();
+}
+
+function launchApp(appId) {
+  fetch('/api/exec/' + encodeURIComponent(appId));
+}
+
+function pinApp(port, appId) {
+  window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), '_blank');
+}
+
+function pinShortcutsDrawer() {
+  window.open('http://127.0.0.1:18000/pin', '_blank');
+}
+
+async function installPkg(pkg) {
+  await fetch('/api/install/' + encodeURIComponent(pkg));
+  pollProgress();
+}
+
+async function removeApp(appId, name) {
+  if (!confirm('Uninstall ' + name + '?')) return;
+  closeModal();
+  await fetch('/api/remove/' + encodeURIComponent(appId));
+  pollProgress();
+}
+
+async function runUpdateAll() {
+  await fetch('/api/update');
+  pollProgress();
+}
+
+function toggleLogs() {
+  const el = document.getElementById('t-logs');
+  el.style.display = el.style.display === 'block' ? 'none' : 'block';
+}
+
+function hideTaskBox() {
+  document.getElementById('task-box').style.display = 'none';
+}
+
+async function pollProgress() {
+  try {
+    const res = await fetch('/api/progress');
+    const data = await res.json();
+    const box = document.getElementById('task-box');
+    const closeBtn = document.getElementById('t-close');
+
+    if (!data.done || (data.queued && data.queued.length > 0)) {
+      lastProgressDone = false;
+      box.style.display = 'block';
+      box.classList.remove('error');
+      closeBtn.style.display = 'none';
+      document.getElementById('t-title').innerText = data.task || 'Working...';
+      document.getElementById('t-pct').innerText = data.pct;
+      document.getElementById('t-fill').style.width = data.pct;
+      document.getElementById('t-queue').innerText = data.queued.length ? ('Queued: ' + data.queued.join(', ')) : 'Running via APT...';
+      const logs = document.getElementById('t-logs');
+      logs.innerText = (data.logs || []).join('\n');
+      logs.scrollTop = logs.scrollHeight;
+    } else if (!lastProgressDone) {
+      lastProgressDone = true;
+      document.getElementById('t-pct').innerText = data.status === 'error' ? 'Failed' : 'Done';
+      document.getElementById('t-fill').style.width = '100%';
+      document.getElementById('t-queue').innerText = data.status === 'error' ? 'Check Details for APT error.' : 'Completed successfully.';
+      const logs = document.getElementById('t-logs');
+      logs.innerText = (data.logs || []).join('\n');
+      closeBtn.style.display = 'inline-block';
+      if (data.status === 'error') {
+        box.classList.add('error');
+        logs.style.display = 'block';
+      } else {
+        setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
+      }
+      await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
+      render();
+    }
+  } catch (e) {}
+}
+
+setInterval(pollProgress, 900);
+init();
+</script>
+</body>
+</html>
+"""
+
+SHORTCUTS_DRAWER_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ChromiumOS Super Shortcuts</title>
+<link rel="icon" type="image/png" href="/store-icon.png">
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#1976D2">
+<style>
+  body { margin:0; background:#EEEEEE; color:#212121; font-family:Roboto,Arial,sans-serif; }
+  .bar { background:#1976D2; color:#fff; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; box-shadow:0 2px 4px rgba(0,0,0,0.2); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:12px; padding:18px; }
+  .tile { background:#fff; border-radius:2px; box-shadow:0 1px 2px rgba(0,0,0,0.16); padding:14px 10px; text-align:center; cursor:pointer; }
+  .tile:hover { box-shadow:0 3px 8px rgba(0,0,0,0.24); }
+  .tile img { width:52px; height:52px; object-fit:contain; margin-bottom:8px; }
+  .tile div { font-size:13px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .btn { background:rgba(255,255,255,0.2); color:#fff; border:none; border-radius:2px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; text-transform:uppercase; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <b>ChromiumOS Super — Desktop Shortcuts</b>
+    <button class="btn" onclick="window.open('http://127.0.0.1:8765','_blank')">Open Store</button>
+  </div>
+  <div class="grid" id="grid">Loading...</div>
+<script>
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
+async function load() {
+  const [apps, pins] = await Promise.all([
+    fetch('http://127.0.0.1:8765/api/apps').then(r=>r.json()),
+    fetch('http://127.0.0.1:8765/api/shortcuts').then(r=>r.json())
+  ]);
+  const list = pins.length ? pins.map(id=>apps.find(a=>a.id===id)).filter(Boolean) : apps.slice(0, 12);
+  document.getElementById('grid').innerHTML = list.map(a =>
+    `<div class="tile" onclick="fetch('http://127.0.0.1:8765/api/exec/${encodeURIComponent(a.id)}')">
+       <img src="http://127.0.0.1:8765/api/icon/${encodeURIComponent(a.id)}">
+       <div>${a.name.replace(/[<>&]/g,'')}</div>
+     </div>`
+  ).join('') || '<div style="padding:20px;color:#757575;">Star apps in ChromiumOS Super Store to pin them here.</div>';
+}
+load();
+</script>
+</body>
+</html>
+"""
+
+
+def build_pin_page(title, manifest_url, icon_url, accent="#689F38", subtitle="Add this app natively to your ChromeOS Shelf and App Launcher."):
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Pin {title} — ChromiumOS Super</title>
+<link rel="icon" type="image/png" href="{icon_url}">
+<link rel="manifest" href="{manifest_url}">
+<meta name="theme-color" content="{accent}">
+<style>
+  body {{ margin:0; background:#EEEEEE; color:#212121; font-family:Roboto,Arial,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; }}
+  .card {{ background:#fff; padding:34px 30px; border-radius:2px; box-shadow:0 2px 10px rgba(0,0,0,0.18); text-align:center; width:380px; max-width:90vw; border-top:4px solid {accent}; }}
+  img {{ width:84px; height:84px; object-fit:contain; margin-bottom:14px; }}
+  h2 {{ margin:0 0 8px 0; font-weight:500; }}
+  p {{ margin:0 0 20px 0; font-size:13px; color:#616161; line-height:1.5; }}
+  button {{ background:{accent}; color:#fff; border:none; border-radius:2px; padding:12px 24px; font-size:13px; font-weight:600; text-transform:uppercase; cursor:pointer; display:none; }}
+  .hint {{ font-size:12px; color:#1976D2; background:#E3F2FD; padding:10px; border-radius:2px; display:none; margin-top:14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <img src="{icon_url}" alt="">
+    <h2>{title}</h2>
+    <p>{subtitle}</p>
+    <button id="pin-btn">Add to ChromeOS Shelf</button>
+    <div id="hint" class="hint">Click the <b>Install</b> icon in Chrome's address bar above (or Menu &rarr; Cast, save, and share &rarr; Install), then right-click the icon on the Shelf &rarr; <b>Pin</b>.</div>
+  </div>
+<script>
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{{}});
+  let deferredPrompt = null;
+  const btn = document.getElementById('pin-btn');
+  const hint = document.getElementById('hint');
+  window.addEventListener('beforeinstallprompt', (e) => {{
+    e.preventDefault();
+    deferredPrompt = e;
+    btn.style.display = 'inline-block';
+    hint.style.display = 'none';
+  }});
+  btn.addEventListener('click', async () => {{
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    const {{ outcome }} = await deferredPrompt.userChoice;
+    if (outcome === 'accepted') setTimeout(() => window.close(), 400);
+  }});
+  setTimeout(() => {{ if (!deferredPrompt) hint.style.display = 'block'; }}, 1200);
+</script>
+</body>
+</html>"""
+
+
+def build_launch_stub(app):
+    return f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Launching {app['name']}</title>
+<link rel="icon" type="image/png" href="/icon.png?app={urllib.parse.quote(app['id'])}">
+<style>
+  body {{ margin:0; background:#EEEEEE; color:#424242; font-family:Roboto,Arial,sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; text-align:center; }}
+  button {{ background:#689F38; color:#fff; border:none; border-radius:2px; padding:10px 18px; font-weight:600; cursor:pointer; margin:6px; }}
+</style></head>
+<body>
+  <div>
+    <h3>Launched {app['name']}</h3>
+    <p style="font-size:13px;color:#757575;">You can close this window if it stays open.</p>
+    <button onclick="window.close()">Close</button>
+  </div>
+<script>setTimeout(() => window.close(), 150);</script>
+</body></html>"""
+
+
+# ==============================================================================
+# HTTP REQUEST HANDLER
+# ==============================================================================
+class HubHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, content_type, body, cors=True):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-cache")
+        if cors:
+            self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.end_headers()
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/api/shortcuts":
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length)
+            try:
+                data = json.loads(raw.decode("utf-8"))
+                if isinstance(data, list):
+                    save_shortcuts([str(x) for x in data])
+                    self._send(200, "application/json", json.dumps({"ok": True}))
+                    return
+            except Exception:
+                pass
+            self._send(400, "application/json", json.dumps({"error": "Invalid JSON"}))
+            return
+        self._send(404, "text/plain", "Not Found")
 
     def do_GET(self):
-        host_header = self.headers.get('Host', '')
+        host_header = self.headers.get("Host", "")
         req_port = 8765
-        if ':' in host_header:
-            try: req_port = int(host_header.split(':')[1])
-            except: pass
+        if ":" in host_header:
+            try:
+                req_port = int(host_header.split(":")[1])
+            except Exception:
+                pass
 
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
-        # ---------------------------------------------------------
-        # EXPLICIT PWA ROUTING (No more hash collisions!)
-        # ---------------------------------------------------------
-        if req_port != 8765 and 10000 <= req_port <= 60000:
-            b64_str = qs.get('b64', [None])[0]
-            if not b64_str:
-                # If accessed blindly, ask the user to re-pin from the UI
-                self.send_response(400)
-                self.end_headers()
-                self.wfile.write(b"Error: Missing binary identifier. Please launch from the SuperOS Software Center.")
-                return
-                
-            pkg = decode_bin(b64_str)
-            icon_uri = get_icon_data_uri(pkg)
+        # Common static assets across Store + PWA ports
+        if parsed.path == "/sw.js":
+            self._send(200, "application/javascript; charset=utf-8", SW_JS)
+            return
+        if parsed.path == "/store-icon.svg":
+            self._send(200, "image/svg+xml", STORE_ICON_SVG)
+            return
+        if parsed.path == "/store-icon.png":
+            self._send(200, "image/png", get_store_icon_png())
+            return
 
+        # ------------------------------------------------------------------
+        # PORT 18000: DEDICATED DESKTOP SHORTCUTS DRAWER PWA
+        # ------------------------------------------------------------------
+        if req_port == SHORTCUTS_PORT:
             if parsed.path == "/manifest.json":
                 manifest = {
-                    "name": pkg.capitalize(),
-                    "short_name": pkg.capitalize(),
-                    "start_url": f"/?b64={b64_str}",
+                    "id": "/shortcuts",
+                    "name": "ChromiumOS Super Shortcuts",
+                    "short_name": "Super Shortcuts",
+                    "start_url": "/",
+                    "scope": "/",
                     "display": "standalone",
-                    "theme_color": C_BG,
-                    "background_color": C_BG,
-                    "icons": [{"src": icon_uri, "sizes": "192x192", "type": "image/png"}]
+                    "theme_color": "#1976D2",
+                    "background_color": "#EEEEEE",
+                    "icons": [{"src": "/store-icon.png", "sizes": "192x192", "type": "image/png"}],
                 }
-                self.send_response(200)
-                self.send_header("Content-type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(manifest).encode())
+                self._send(200, "application/manifest+json", json.dumps(manifest))
                 return
-                
             if parsed.path == "/pin":
-                html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Pin {pkg}</title>
-                <link rel="icon" href="{icon_uri}">
-                <link rel="manifest" href="/manifest.json?b64={b64_str}">
-                <style>
-                    body {{ background-color: {C_BG}; color: {C_TEXT}; font-family: sans-serif; text-align: center; padding: 50px; margin: 0; }}
-                    img {{ width: 96px; height: 96px; margin-bottom: 20px; border-radius: 16px; }}
-                    button {{ background-color: {C_PRIMARY}; color: {C_BG}; border: none; padding: 14px 28px; border-radius: 28px; font-size: 15px; font-weight: bold; cursor: pointer; margin-top: 20px; transition: 0.2s; }}
-                    button:hover {{ background-color: #aecbfa; }}
-                </style>
-                </head>
-                <body>
-                    <img src="{icon_uri}">
-                    <h2 style="margin-bottom: 8px;">Pin {pkg.capitalize()}</h2>
-                    <p style="color: {C_MUTED}; font-size: 14px;">To add this app natively to your ChromeOS shelf, click the button below.</p>
-                    <button id="install-btn" style="display: none;">Add to Shelf</button>
-                    <p id="fallback-txt" style="display: none; color: {C_PRIMARY}; font-weight: bold;">Click the Install icon (⤓) in the URL bar above!</p>
-                    <script>
-                        let deferredPrompt;
-                        window.addEventListener('beforeinstallprompt', (e) => {{
-                            e.preventDefault(); deferredPrompt = e;
-                            document.getElementById('install-btn').style.display = 'inline-block';
-                        }});
-                        document.getElementById('install-btn').addEventListener('click', async () => {{
-                            deferredPrompt.prompt();
-                            const {{ outcome }} = await deferredPrompt.userChoice;
-                            if(outcome === 'accepted') window.close();
-                        }});
-                        setTimeout(() => {{ if(!deferredPrompt) document.getElementById('fallback-txt').style.display = 'block'; }}, 1000);
-                    </script>
-                </body></html>"""
-                self.send_response(200)
-                self.send_header("Content-type", "text/html; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(html.encode('utf-8'))
+                html = build_pin_page(
+                    "Desktop Shortcuts",
+                    "/manifest.json",
+                    "/store-icon.png",
+                    accent="#1976D2",
+                    subtitle="Pin a single quick-launch drawer to your ChromeOS Shelf for all your starred Debian apps.",
+                )
+                self._send(200, "text/html; charset=utf-8", html)
+                return
+            self._send(200, "text/html; charset=utf-8", SHORTCUTS_DRAWER_HTML)
+            return
+
+        # ------------------------------------------------------------------
+        # PORTS 18001..18999: PER-APP NATIVE SHELF PWA BRIDGE
+        # ------------------------------------------------------------------
+        if 18001 <= req_port <= 18999:
+            app_id = qs.get("app", [None])[0]
+            app = get_app_by_id(app_id) if app_id else None
+            # Fallback: match by deterministic port if query string was stripped
+            if not app:
+                app = next((a for a in get_installed_apps() if a["port"] == req_port), None)
+            if not app:
+                self._send(404, "text/html; charset=utf-8", "<h3>App not found. Re-pin it from ChromiumOS Super Store.</h3>")
                 return
 
-            if parsed.path == "/" or parsed.path == "/launch":
-                if subprocess.run(["which", pkg], capture_output=True).returncode != 0:
-                    cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", pkg]
-                    queue_apt_task(f"Installing {pkg}", pkg, cmd)
-                    
-                    html = f"""<!DOCTYPE html><html><head><meta charset="utf-8"><title>Installing {pkg}</title>
-                    <link rel="icon" href="{icon_uri}">
-                    <style>
-                        body {{ background-color: {C_BG}; color: {C_TEXT}; font-family: sans-serif; text-align: center; padding: 80px; margin: 0; }}
-                        .box {{ background: {C_SURFACE}; padding: 40px; border-radius: 16px; border: 1px solid {C_BORDER}; max-width: 400px; margin: 0 auto; }}
-                        .bar {{ width: 100%; height: 8px; background: {C_BG}; border-radius: 4px; overflow: hidden; margin-top: 20px; }}
-                        .fill {{ height: 100%; background: {C_PRIMARY}; width: 0%; transition: width 0.3s; }}
-                    </style>
-                    </head>
-                    <body>
-                        <div class="box">
-                            <img src="{icon_uri}" style="width:64px; height:64px; border-radius:12px; margin-bottom:15px;">
-                            <h3>Installing Synced App</h3>
-                            <p style="color:{C_MUTED};">Fetching <b>{pkg}</b> from Debian repositories...</p>
-                            <h1 id="pct">Queued...</h1>
-                            <div class="bar"><div class="fill" id="fill"></div></div>
-                        </div>
-                        <script>
-                            let interval = setInterval(async () => {{
-                                let res = await fetch('http://127.0.0.1:8765/api/progress');
-                                let data = await res.json();
-                                if(data.pkg === "{pkg}") {{
-                                    document.getElementById('pct').innerText = data.pct;
-                                    document.getElementById('fill').style.width = data.pct;
-                                }} else {{ document.getElementById('pct').innerText = "Waiting in Queue..."; }}
-                                if(data.done && data.pkg === "{pkg}") {{
-                                    clearInterval(interval);
-                                    document.getElementById('pct').innerText = "Complete! Launching...";
-                                    setTimeout(() => window.location.reload(), 1000);
-                                }}
-                            }}, 500);
-                        </script>
-                    </body></html>"""
-                    self.send_response(200)
-                    self.send_header("Content-type", "text/html; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(html.encode('utf-8'))
-                    return
-                else:
-                    launch_application(pkg)
-                    html = f"""<!DOCTYPE html><html><head><script>window.close();</script></head><body></body></html>"""
-                    self.send_response(200)
-                    self.send_header("Content-type", "text/html; charset=utf-8")
-                    self.end_headers()
-                    self.wfile.write(html.encode('utf-8'))
-                    return
+            q_id = urllib.parse.quote(app["id"])
+            if parsed.path == "/icon.png":
+                png_bytes, mime = get_app_icon_bytes(app, force_png=True)
+                self._send(200, mime, png_bytes)
+                return
+            if parsed.path == "/manifest.json":
+                manifest = {
+                    "id": f"/?app={q_id}",
+                    "name": app["name"],
+                    "short_name": app["name"][:18],
+                    "start_url": f"/?app={q_id}",
+                    "scope": "/",
+                    "display": "standalone",
+                    "theme_color": "#689F38",
+                    "background_color": "#EEEEEE",
+                    "icons": [{"src": f"/icon.png?app={q_id}", "sizes": "192x192", "type": "image/png"}],
+                }
+                self._send(200, "application/manifest+json", json.dumps(manifest))
+                return
+            if parsed.path == "/pin":
+                html = build_pin_page(
+                    app["name"],
+                    f"/manifest.json?app={q_id}",
+                    f"/icon.png?app={q_id}",
+                )
+                self._send(200, "text/html; charset=utf-8", html)
+                return
+            if parsed.path in ("/", "/launch"):
+                launch_application(app)
+                self._send(200, "text/html; charset=utf-8", build_launch_stub(app))
+                return
+            self._send(404, "text/plain", "Not Found")
             return
 
-        # ---------------------------------------------------------
-        # MAIN SOFTWARE CENTER UI ROUTING
-        # ---------------------------------------------------------
-        if parsed.path == "/api/progress":
-            install_progress["queued"] = [q[1] for q in apt_queue]
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(install_progress).encode())
+        # ------------------------------------------------------------------
+        # PORT 8765: MAIN CHROMIUMOS SUPER STORE
+        # ------------------------------------------------------------------
+        if parsed.path in ("/", "/index.html"):
+            self._send(200, "text/html; charset=utf-8", STORE_HTML)
             return
-            
-        if parsed.path == "/" or parsed.path == "/index.html":
-            html = f"""
-            <!DOCTYPE html>
-            <html>
-            <head>
-                <meta charset="utf-8">
-                <title>Software Center</title>
-                <style>
-                    body {{ background-color: {C_BG}; color: {C_TEXT}; font-family: 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; margin: 0; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }}
-                    .header {{ display: flex; align-items: center; justify-content: space-between; padding: 16px 32px; background-color: {C_BG}; border-bottom: 1px solid #3c4043; }}
-                    .logo {{ font-size: 20px; font-weight: 500; color: {C_TEXT}; display: flex; align-items: center; gap: 10px; width: 250px; }}
-                    .search-container {{ flex-grow: 1; max-width: 600px; }}
-                    .search-bar {{ width: 100%; padding: 12px 24px; border-radius: 24px; background-color: #303134; border: 1px solid transparent; color: white; font-size: 15px; outline: none; transition: 0.2s; box-sizing: border-box; }}
-                    .search-bar:focus {{ background-color: {C_BG}; border-color: {C_PRIMARY}; }}
-                    .tabs {{ display: flex; justify-content: center; gap: 32px; padding: 12px 0; background-color: {C_BG}; border-bottom: 1px solid #3c4043; }}
-                    .tab {{ cursor: pointer; font-size: 14px; font-weight: 500; color: {C_MUTED}; padding-bottom: 8px; position: relative; transition: 0.2s; }}
-                    .tab.active {{ color: {C_PRIMARY}; }}
-                    .tab.active::after {{ content: ''; position: absolute; bottom: -1px; left: 0; right: 0; height: 3px; background-color: {C_PRIMARY}; border-radius: 3px 3px 0 0; }}
-                    .content {{ flex-grow: 1; padding: 32px; overflow-y: auto; }}
-                    .grid {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 20px; }}
-                    .card {{ background-color: {C_SURFACE}; border: 1px solid #3c4043; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; transition: 0.2s; position: relative; }}
-                    .card:hover {{ background-color: #35363a; transform: translateY(-2px); }}
-                    .card-header {{ display: flex; align-items: center; gap: 16px; margin-bottom: 16px; }}
-                    .app-icon {{ width: 48px; height: 48px; border-radius: 12px; object-fit: contain; }}
-                    .app-name {{ font-size: 16px; font-weight: 500; word-wrap: break-word; line-height: 1.2; padding-right: 20px; }}
-                    .app-desc {{ font-size: 13px; color: {C_MUTED}; flex-grow: 1; margin-bottom: 20px; line-height: 1.4; }}
-                    .btn-group {{ display: flex; gap: 10px; }}
-                    .btn {{ flex: 1; background-color: transparent; color: {C_PRIMARY}; border: 1px solid {C_BORDER}; border-radius: 18px; padding: 8px 16px; font-size: 13px; font-weight: 500; cursor: pointer; transition: 0.2s; text-align: center; }}
-                    .btn:hover {{ background-color: rgba(138, 180, 248, 0.08); border-color: {C_PRIMARY}; }}
-                    .btn-filled {{ background-color: {C_PRIMARY}; color: {C_BG}; border: none; }}
-                    .btn-filled:hover {{ background-color: #aecbfa; }}
-                    .remove-btn {{ position: absolute; top: 10px; right: 10px; color: {C_MUTED}; cursor: pointer; font-size: 16px; background: none; border: none; transition: 0.2s; }}
-                    .remove-btn:hover {{ color: {C_DANGER}; }}
-                    
-                    #global-task-ui {{ position: fixed; bottom: 20px; right: 20px; width: 350px; background: {C_SURFACE}; border: 1px solid {C_BORDER}; border-radius: 12px; padding: 20px; box-shadow: 0 10px 20px rgba(0,0,0,0.5); display: none; z-index: 1000; }}
-                    .progress-container {{ width: 100%; height: 6px; background-color: #3c4043; border-radius: 3px; overflow: hidden; margin-top: 10px; margin-bottom: 10px; }}
-                    .progress-bar {{ width: 0%; height: 100%; background-color: {C_PRIMARY}; transition: width 0.3s ease; }}
-                    .queue-list {{ font-size: 12px; color: {C_MUTED}; max-height: 60px; overflow-y: auto; margin-top: 10px; }}
-                    .update-panel {{ max-width: 800px; margin: 0 auto; text-align: center; padding: 40px; }}
-                </style>
-            </head>
-            <body>
-                <div class="header">
-                    <div class="logo"><div style="background:{C_PRIMARY}; color:{C_BG}; border-radius:8px; padding:4px 8px; font-weight:bold; margin-right:8px;">OS</div>Software Center</div>
-                    <div class="search-container"><input type="text" id="search-bar" class="search-bar" placeholder="Search installed apps..." onkeyup="handleSearch(event)"></div>
-                    <div style="width: 250px;"></div>
-                </div>
-                <div class="tabs">
-                    <div class="tab active" id="tab-btn-library" onclick="switchTab('library')">Library</div>
-                    <div class="tab" id="tab-btn-store" onclick="switchTab('store')">Discover Packages</div>
-                    <div class="tab" id="tab-btn-update" onclick="switchTab('update')">System Updates</div>
-                </div>
-                <div class="content">
-                    <div id="tab-library"><div class="grid" id="library-grid">Loading apps...</div></div>
-                    
-                    <div id="tab-store" style="display: none;">
-                        <div style="color:{C_MUTED}; text-align:center; margin-bottom:24px;">Press Enter in the search bar to search the Debian repository.</div>
-                        <div class="grid" id="store-grid"></div>
-                    </div>
-                    
-                    <div id="tab-update" style="display: none;" class="update-panel">
-                        <h2>Keep SuperOS Secure</h2>
-                        <p style="color:{C_MUTED}; margin-bottom: 30px;">Regularly check for and install the latest security patches and framework updates.</p>
-                        <button class="btn btn-filled" style="padding: 12px 24px; font-size: 16px;" onclick="runAptTask('update', 'System Update')">Check & Install Updates</button>
-                    </div>
-                </div>
 
-                <div id="global-task-ui">
-                    <div style="font-weight: bold; font-size: 14px;" id="g-task-title">Processing...</div>
-                    <div class="progress-container"><div class="progress-bar" id="g-bar"></div></div>
-                    <div style="font-size: 12px; color: {C_PRIMARY};" id="g-task-pct">0.0%</div>
-                    <div class="queue-list" id="g-queue-list"></div>
-                </div>
+        if parsed.path == "/manifest.json":
+            manifest = {
+                "id": "/",
+                "name": STORE_NAME,
+                "short_name": "Super Store",
+                "start_url": "/",
+                "scope": "/",
+                "display": "standalone",
+                "theme_color": "#689F38",
+                "background_color": "#EEEEEE",
+                "icons": [{"src": "/store-icon.png", "sizes": "192x192", "type": "image/png"}],
+            }
+            self._send(200, "application/manifest+json", json.dumps(manifest))
+            return
 
-                <script>
-                    let allApps = [];
-                    let currentTab = 'library';
+        if parsed.path == "/api/apps":
+            self._send(200, "application/json", json.dumps(get_installed_apps(force=True)))
+            return
 
-                    function switchTab(tab) {{
-                        currentTab = tab;
-                        document.querySelectorAll('.tab').forEach(el => el.classList.remove('active'));
-                        document.getElementById('tab-btn-' + tab).classList.add('active');
-                        document.getElementById('tab-library').style.display = tab === 'library' ? 'block' : 'none';
-                        document.getElementById('tab-store').style.display = tab === 'store' ? 'block' : 'none';
-                        document.getElementById('tab-update').style.display = tab === 'update' ? 'block' : 'none';
-                        
-                        const sb = document.getElementById('search-bar');
-                        sb.style.visibility = tab === 'update' ? 'hidden' : 'visible';
-                        sb.placeholder = tab === 'library' ? 'Search installed apps...' : 'Search packages and press Enter...';
-                        sb.value = '';
-                        if(tab === 'library') renderLibrary(allApps);
-                    }}
+        if parsed.path == "/api/shortcuts":
+            self._send(200, "application/json", json.dumps(load_shortcuts()))
+            return
 
-                    function handleSearch(e) {{
-                        const query = e.target.value.toLowerCase();
-                        if (currentTab === 'library') renderLibrary(allApps.filter(app => app.name.toLowerCase().includes(query)));
-                        else if (currentTab === 'store' && e.key === 'Enter' && query.length >= 2) searchStore(query);
-                    }}
-
-                    async function fetchLibrary() {{
-                        const res = await fetch('/api/apps');
-                        allApps = await res.json();
-                        if(currentTab === 'library') renderLibrary(allApps);
-                    }}
-
-                    function renderLibrary(apps) {{
-                        const grid = document.getElementById('library-grid');
-                        grid.innerHTML = '';
-                        apps.forEach(app => {{
-                            grid.innerHTML += `
-                                <div class="card">
-                                    <button class="remove-btn" onclick="runAptTask('remove', '${{app.binary}}', '${{app.b64}}')" title="Uninstall">&#10006;</button>
-                                    <div class="card-header">
-                                        <img src="/api/icon/${{app.b64}}" class="app-icon" onerror="this.style.display='none'">
-                                        <div class="app-name">${{app.name}}</div>
-                                    </div>
-                                    <div class="btn-group">
-                                        <button class="btn btn-filled" onclick="launchApp('${{app.b64}}')">Launch</button>
-                                        <button class="btn" onclick="pinApp('${{app.port}}', '${{app.b64}}')">Pin to Shelf</button>
-                                    </div>
-                                </div>
-                            `;
-                        }});
-                    }}
-
-                    async function searchStore(query) {{
-                        const grid = document.getElementById('store-grid');
-                        grid.innerHTML = '<div style="grid-column: 1/-1; text-align:center; padding: 40px;">Searching repository...</div>';
-                        const res = await fetch('/api/search/' + encodeURIComponent(query));
-                        const packages = await res.json();
-                        grid.innerHTML = packages.length === 0 ? '<div style="grid-column: 1/-1; text-align:center;">No packages found.</div>' : '';
-                        packages.forEach(pkg => {{
-                            grid.innerHTML += `
-                                <div class="card">
-                                    <div class="app-name" style="margin-bottom: 8px;">${{pkg.name}}</div>
-                                    <div class="app-desc">${{pkg.desc}}</div>
-                                    <button class="btn btn-filled" onclick="runAptTask('install', '${{pkg.name}}')">Install Package</button>
-                                </div>
-                            `;
-                        }});
-                    }}
-
-                    function launchApp(b64) {{ fetch('/api/exec/' + b64); }}
-                    function pinApp(port, b64) {{ window.open('http://127.0.0.1:' + port + '/pin?b64=' + b64, '_blank'); }}
-
-                    async function runAptTask(action, name, b64='') {{
-                        let url = '';
-                        if(action === 'install') url = '/api/install/' + name;
-                        else if (action === 'remove') {{
-                            if(!confirm("Are you sure you want to uninstall " + name + "?")) return;
-                            url = '/api/remove/' + b64;
-                        }} else if (action === 'update') {{
-                            url = '/api/update';
-                        }}
-                        fetch(url); 
-                    }}
-                    
-                    setInterval(async () => {{
-                        try {{
-                            let res = await fetch('/api/progress');
-                            let data = await res.json();
-                            let ui = document.getElementById('global-task-ui');
-                            
-                            if(!data.done || data.queued.length > 0) {{
-                                ui.style.display = 'block';
-                                document.getElementById('g-task-title').innerText = data.task || "Waiting...";
-                                document.getElementById('g-bar').style.width = data.pct;
-                                document.getElementById('g-task-pct').innerText = data.pct;
-                                
-                                let qHtml = "";
-                                data.queued.forEach(q => qHtml += `<div>⏱ Queued: ${{q}}</div>`);
-                                document.getElementById('g-queue-list').innerHTML = qHtml;
-                            }} else {{
-                                if(ui.style.display === 'block') {{
-                                    ui.style.display = 'none';
-                                    fetchLibrary();
-                                }}
-                            }}
-                        }} catch(e) {{}}
-                    }}, 800);
-
-                    fetchLibrary();
-                </script>
-            </body>
-            </html>
-            """
-            self.send_response(200)
-            self.send_header("Content-type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(html.encode('utf-8'))
+        if parsed.path == "/api/featured":
+            installed_bins = {os.path.basename(a["binary"]).lower() for a in get_installed_apps()}
+            installed_ids = {a["id"].lower() for a in get_installed_apps()}
+            out = []
+            for item in CURATED_APPS:
+                n = item["name"].lower()
+                is_inst = (n in installed_bins) or any(n in aid for aid in installed_ids) or (shutil.which(n) is not None)
+                out.append({**item, "installed": is_inst})
+            self._send(200, "application/json", json.dumps(out))
             return
 
         if parsed.path.startswith("/api/icon/"):
-            b64 = parsed.path.split("/api/icon/")[1]
-            binary = decode_bin(b64)
-            app = next((a for a in self.get_installed_apps() if a['binary'] == binary), None)
-            icon_uri = get_icon_data_uri(app['name'] if app else binary, app['icon_name'] if app else None)
-            mime = icon_uri.split(';')[0].split(':')[1]
-            b64_data = icon_uri.split(',')[1]
-            self.send_response(200)
-            self.send_header("Content-type", mime)
-            self.end_headers()
-            self.wfile.write(base64.b64decode(b64_data))
-            return
-
-        if parsed.path.startswith("/api/apps"):
-            self.send_response(200)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(self.get_installed_apps()).encode())
-            return
-            
-        if parsed.path.startswith("/api/search/"):
-            query = urllib.parse.unquote(parsed.path.split("/api/search/")[1])
-            try:
-                output = subprocess.check_output(f"apt-cache search {query} | head -n 30", shell=True, text=True)
-                results = [{"name": line.split(' - ', 1)[0].strip(), "desc": line.split(' - ', 1)[1].strip()} for line in output.strip().split('\n') if ' - ' in line]
-                self.send_response(200)
-            except:
-                results = []
-                self.send_response(500)
-            self.send_header("Content-type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(results).encode())
+            app_id = urllib.parse.unquote(parsed.path[len("/api/icon/"):])
+            app = get_app_by_id(app_id)
+            raw, mime = get_app_icon_bytes(app, force_png=False)
+            self._send(200, mime, raw)
             return
 
         if parsed.path.startswith("/api/exec/"):
-            binary = decode_bin(parsed.path.split("/api/exec/")[1])
-            launch_application(binary)
-            self.send_response(204)
-            self.end_headers()
+            app_id = urllib.parse.unquote(parsed.path[len("/api/exec/"):])
+            app = get_app_by_id(app_id)
+            if not app:
+                self._send(404, "application/json", json.dumps({"error": "App not found"}))
+                return
+            ok = launch_application(app)
+            self._send(200 if ok else 500, "application/json", json.dumps({"ok": ok}))
+            return
+
+        if parsed.path == "/api/search":
+            q = qs.get("q", [""])[0].strip()
+            if len(q) < 2:
+                self._send(200, "application/json", "[]")
+                return
+            try:
+                res = subprocess.run(["apt-cache", "search", "--", q], capture_output=True, text=True, timeout=10)
+                results = []
+                for line in res.stdout.splitlines()[:40]:
+                    if " - " in line:
+                        name, desc = line.split(" - ", 1)
+                        results.append({"name": name.strip(), "desc": desc.strip(), "installed": shutil.which(name.strip()) is not None})
+                self._send(200, "application/json", json.dumps(results))
+            except Exception:
+                self._send(500, "application/json", "[]")
             return
 
         if parsed.path.startswith("/api/install/"):
-            pkg = urllib.parse.unquote(parsed.path.split("/api/install/")[1])
-            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", pkg]
-            queue_apt_task(f"Installing {pkg}", pkg, cmd)
-            self.send_response(200)
-            self.end_headers()
-            return
-            
-        if parsed.path.startswith("/api/remove/"):
-            pkg = os.path.basename(decode_bin(parsed.path.split("/api/remove/")[1]))
-            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", pkg]
-            queue_apt_task(f"Removing {pkg}", pkg, cmd)
-            self.send_response(200)
-            self.end_headers()
-            return
-            
-        if parsed.path == "/api/update":
-            def update_thread():
-                subprocess.run(["sudo", "apt-get", "update", "-y"])
-                cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "upgrade", "-y"]
-                queue_apt_task("System Update", "upgrade", cmd)
-            threading.Thread(target=update_thread, daemon=True).start()
-            self.send_response(200)
-            self.end_headers()
+            pkg = urllib.parse.unquote(parsed.path[len("/api/install/"):]).strip()
+            if not pkg or pkg.startswith("-"):
+                self._send(400, "application/json", json.dumps({"error": "Invalid package"}))
+                return
+            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
+            queue_apt_task(f"Installing {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=True)
+            self._send(200, "application/json", json.dumps({"queued": pkg}))
             return
 
-socketserver.TCPServer.allow_reuse_address = True
-with socketserver.TCPServer(("127.0.0.1", 8765), HubHandler) as httpd:
-    print("Software Center Hub running on port 8765...")
-    httpd.serve_forever()
+        if parsed.path.startswith("/api/remove/"):
+            app_id = urllib.parse.unquote(parsed.path[len("/api/remove/"):]).strip()
+            app = get_app_by_id(app_id)
+            pkg = resolve_debian_package(app) if app else app_id
+            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", "--", pkg]
+            queue_apt_task(f"Uninstalling {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=False)
+            self._send(200, "application/json", json.dumps({"queued": pkg}))
+            return
+
+        if parsed.path == "/api/upgradable":
+            pkgs = []
+            try:
+                res = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True, timeout=10)
+                for line in res.stdout.splitlines():
+                    if "/" in line and not line.startswith("Listing"):
+                        parts = line.split()
+                        pkgs.append({"name": line.split("/", 1)[0], "version": parts[1] if len(parts) > 1 else ""})
+            except Exception:
+                pass
+            host_ver = "unknown"
+            for vf in ("/proc/1/root/etc/superos-version", "/etc/superos-version"):
+                if os.path.isfile(vf):
+                    try:
+                        host_ver = open(vf).read().strip()
+                        break
+                    except Exception:
+                        pass
+            self._send(200, "application/json", json.dumps({"packages": pkgs, "host_version": host_ver}))
+            return
+
+        if parsed.path == "/api/update":
+            steps = [
+                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 2.0, 25.0),
+                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "upgrade", "-y"], 25.0, 99.0),
+            ]
+            queue_apt_task("Updating Debian Packages", "__system_update__", steps, update_if_stale=False)
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path == "/api/progress":
+            with apt_lock:
+                payload = dict(install_progress)
+            self._send(200, "application/json", json.dumps(payload))
+            return
+
+        self._send(404, "text/plain", "Not Found")
+
+
+class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+if __name__ == "__main__":
+    with ThreadedHTTPServer(("127.0.0.1", 8765), HubHandler) as httpd:
+        print("ChromiumOS Super Store running on http://127.0.0.1:8765 ...", flush=True)
+        httpd.serve_forever()
