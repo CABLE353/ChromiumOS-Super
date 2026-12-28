@@ -1004,7 +1004,242 @@ def start_ota_update(force=False):
     threading.Thread(target=_run_ota_worker, args=(force,), daemon=True).start()
     return True
 
+# ==============================================================================
+# HOST OTA UPDATE ENGINE (INVOKES HOST /usr/bin/update-superos WITH LIVE PROGRESS)
+# ==============================================================================
+GITHUB_REPO = "CABLE353/ChromiumOS-Super"
+ota_lock = threading.Lock()
+_ota_check_cache = {"ts": 0.0, "data": None}
+ota_state = {
+    "running": False,
+    "done": True,
+    "status": "idle",        # idle | running | ok | uptodate | error
+    "stage": 0,              # 0..5 matching [1/5]..[5/5]
+    "stage_label": "Ready",
+    "pct": 0.0,
+    "target_ver": "",
+    "reboot_required": False,
+    "logs": [],
+}
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CURL_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_CURL_BAR_RE = re.compile(r"^[#O=\-.\s]*\d+(?:\.\d+)?%$")
+
+
+def _get_host_version():
+    for vf in ("/etc/superos-version", "/proc/1/root/etc/superos-version"):
+        if os.path.isfile(vf):
+            try:
+                v = open(vf, "r", encoding="utf-8", errors="ignore").read().strip()
+                if v:
+                    return v
+            except Exception:
+                pass
+    return "unknown"
+
+
+def _ver_tuple(v):
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", (v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def check_ota_release(force=False):
+    now = time.monotonic()
+    with ota_lock:
+        if not force and _ota_check_cache["data"] and (now - _ota_check_cache["ts"]) < 60.0:
+            return dict(_ota_check_cache["data"])
+
+    installed = _get_host_version()
+    out = {
+        "installed": installed,
+        "latest": "",
+        "update_available": False,
+        "asset_size": 0,
+        "published_at": "",
+        "notes": "",
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
+        "error": "",
+    }
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,
+                "Cache-Control": "no-cache",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        latest = str(data.get("tag_name") or "").strip()
+        out["latest"] = latest
+        out["published_at"] = str(data.get("published_at") or "")
+        out["release_url"] = str(data.get("html_url") or out["release_url"])
+        notes = str(data.get("body") or "").strip()
+        out["notes"] = notes[:600] + ("…" if len(notes) > 600 else "")
+
+        for asset in data.get("assets") or []:
+            if asset.get("name") == "superos-host-update.tar.gz":
+                out["asset_size"] = int(asset.get("size") or 0)
+                break
+
+        t_inst = _ver_tuple(installed)
+        t_lat = _ver_tuple(latest)
+        if t_inst and t_lat:
+            out["update_available"] = t_lat > t_inst
+        elif latest:
+            out["update_available"] = (installed != latest)
+    except Exception as e:
+        out["error"] = str(e)
+
+    with ota_lock:
+        _ota_check_cache["ts"] = now
+        _ota_check_cache["data"] = dict(out)
+    return out
+
+
+def _ota_log(line, replace_bar=False):
+    with ota_lock:
+        if replace_bar and ota_state["logs"] and ota_state["logs"][-1].startswith("    Downloading:"):
+            ota_state["logs"][-1] = line
+        else:
+            ota_state["logs"].append(line)
+            if len(ota_state["logs"]) > 60:
+                ota_state["logs"] = ota_state["logs"][-60:]
+
+
+def _run_ota_worker(force=False):
+    cmd = ["sudo", "chroot", "/proc/1/root", "/usr/bin/update-superos"]
+    if force:
+        cmd.append("--force")
+
+    rc = 1
+    saw_uptodate = False
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        fd = proc.stdout.fileno()
+        pending = ""
+
+        def handle_line(raw_line):
+            nonlocal saw_uptodate
+            seg = _ANSI_RE.sub("", raw_line).strip()
+            if not seg:
+                return
+
+            if _CURL_BAR_RE.match(seg):
+                m = _CURL_PCT_RE.search(seg)
+                if m:
+                    val = min(100.0, max(0.0, float(m.group(1))))
+                    with ota_lock:
+                        if ota_state["stage"] <= 2:
+                            ota_state["stage"] = 2
+                            ota_state["stage_label"] = f"Downloading payload ({val:.0f}%)"
+                            ota_state["pct"] = max(ota_state["pct"], 15.0 + val * 0.50)
+                    _ota_log(f"    Downloading: {val:.1f}%", replace_bar=True)
+                return
+
+            _ota_log(seg)
+            if seg.startswith("[1/5]"):
+                with ota_lock:
+                    ota_state.update(stage=1, stage_label="Checking GitHub Releases…", pct=max(ota_state["pct"], 8.0))
+            elif seg.startswith("Latest") and ":" in seg:
+                ver = seg.split(":", 1)[1].strip()
+                if ver:
+                    with ota_lock:
+                        ota_state["target_ver"] = ver
+            elif "Already up to date" in seg:
+                saw_uptodate = True
+            elif seg.startswith("[2/5]"):
+                with ota_lock:
+                    ota_state.update(stage=2, stage_label="Downloading host update payload…", pct=max(ota_state["pct"], 15.0))
+            elif "SHA-256" in seg and "OK" in seg:
+                with ota_lock:
+                    ota_state.update(stage_label="SHA-256 verified", pct=max(ota_state["pct"], 68.0))
+            elif seg.startswith("[3/5]"):
+                with ota_lock:
+                    ota_state.update(stage=3, stage_label="Running pre-flight syntax & logical checks…", pct=max(ota_state["pct"], 72.0))
+            elif "Validation: PASSED" in seg:
+                with ota_lock:
+                    ota_state.update(stage_label="Pre-flight validation passed", pct=max(ota_state["pct"], 84.0))
+            elif seg.startswith("[4/5]"):
+                with ota_lock:
+                    ota_state.update(stage=4, stage_label="Applying host files atomically…", pct=max(ota_state["pct"], 86.0))
+            elif seg.startswith("[5/5]"):
+                with ota_lock:
+                    ota_state.update(stage=5, stage_label="Syncing & remounting root read-only…", pct=max(ota_state["pct"], 95.0))
+
+        while True:
+            try:
+                chunk = os.read(fd, 512)
+            except OSError:
+                break
+            if not chunk:
+                break
+            pending += chunk.decode("utf-8", errors="replace")
+            parts = re.split(r"[\r\n]+", pending)
+            pending = parts.pop()
+            for p in parts:
+                handle_line(p)
+        if pending.strip():
+            handle_line(pending)
+
+        rc = proc.wait()
+    except Exception as e:
+        _ota_log(f"ERROR: {e}")
+        rc = 1
+    finally:
+        if proc and proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    with ota_lock:
+        _ota_check_cache["ts"] = 0.0
+        ota_state["running"] = False
+        ota_state["done"] = True
+        if rc == 0:
+            ota_state["stage"] = 5
+            ota_state["pct"] = 100.0
+            if saw_uptodate:
+                ota_state["status"] = "uptodate"
+                ota_state["stage_label"] = "Already up to date"
+                ota_state["reboot_required"] = False
+            else:
+                ota_state["status"] = "ok"
+                ota_state["stage_label"] = "Update complete — reboot to reload Upstart services"
+                ota_state["reboot_required"] = True
+        else:
+            ota_state["status"] = "error"
+            ota_state["stage_label"] = f"Update failed (exit code {rc}) — check logs"
+
+
+def start_ota_update(force=False):
+    with ota_lock:
+        if ota_state["running"]:
+            return False
+        ota_state.update({
+            "running": True,
+            "done": False,
+            "status": "running",
+            "stage": 1,
+            "stage_label": "Starting host updater…",
+            "pct": 5.0,
+            "target_ver": "",
+            "reboot_required": False,
+            "logs": [f"==> sudo chroot /proc/1/root /usr/bin/update-superos{' --force' if force else ''}"],
+        })
+    threading.Thread(target=_run_ota_worker, args=(force,), daemon=True).start()
+    return True
 # ==============================================================================
 # DESKTOP APP REGISTRY, PACKAGE METADATA & DEBOUNCED LAUNCHER
 # ==============================================================================
@@ -1677,15 +1912,16 @@ STORE_HTML = r"""<!DOCTYPE html>
     cursor: pointer;
     transition: background 0.12s;
   }
+  .btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .btn-play { background: var(--chr-primary); color: #fff; }
-  .btn-play:hover { background: var(--chr-primary-dark); }
+  .btn-play:hover:not(:disabled) { background: var(--chr-primary-dark); }
   .btn-flex { flex: 1; }
   .btn-outline { background: #fff; color: var(--chr-primary); border: 1px solid var(--chr-primary); }
-  .btn-outline:hover { background: var(--chr-tint); }
+  .btn-outline:hover:not(:disabled) { background: var(--chr-tint); }
   .btn-flat { background: #F8F9FA; color: #3C4043; border: 1px solid var(--divider); }
-  .btn-flat:hover { background: #ECEFF1; }
+  .btn-flat:hover:not(:disabled) { background: #ECEFF1; }
   .btn-danger { background: #fff; color: var(--chr-red); border: 1px solid #F28B82; }
-  .btn-danger:hover { background: #FCE8E6; }
+  .btn-danger:hover:not(:disabled) { background: #FCE8E6; }
 
   .sys-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
 
@@ -1706,7 +1942,7 @@ STORE_HTML = r"""<!DOCTYPE html>
   }
   .pkg-row:last-child { border-bottom: none; }
 
-  /* Full App Store Page (Pre-Android 7 Play Store Detail Aesthetic in Chromium Blue) */
+  /* Full App Store Page */
   .sp-wrap { max-width: 860px; margin: 0 auto; background: #fff; min-height: 100%; }
   .sp-hero {
     height: 190px;
@@ -1777,7 +2013,6 @@ STORE_HTML = r"""<!DOCTYPE html>
 
   .sp-divider { height: 1px; background: var(--divider); margin: 0 28px; }
 
-  /* 4 Circular Stat Badges (Modeled on classic Play Store detail page) */
   .sp-badges {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -1912,6 +2147,50 @@ STORE_HTML = r"""<!DOCTYPE html>
     display: none;
     white-space: pre-wrap;
   }
+
+  /* Host OTA Update Panel */
+  .ota-head { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap; }
+  .ota-pill {
+    display:inline-block; font-size:10px; font-weight:700; text-transform:uppercase;
+    letter-spacing:0.5px; padding:3px 8px; border-radius:2px; margin-left:8px; vertical-align:middle;
+    background:#ECEFF1; color:#5F6368;
+  }
+  .ota-pill.avail { background:#E8F0FE; color:#1967D2; }
+  .ota-pill.ok { background:#E6F4EA; color:#137333; }
+  .ota-pill.run { background:#FEF7E0; color:#B06000; }
+  .ota-pill.err { background:#FCE8E6; color:#C5221F; }
+  .ota-vers { display:flex; gap:18px; flex-wrap:wrap; margin:14px 0 6px 0; font-size:13px; color:#3C4043; }
+  .ota-notes {
+    margin:10px 0 14px 0; padding:10px 14px; background:#F8F9FA; border-left:3px solid var(--chr-primary);
+    font-size:12px; color:#3C4043; white-space:pre-wrap; line-height:1.5; max-height:110px; overflow-y:auto;
+  }
+  .ota-steps { display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; margin:14px 0 10px 0; }
+  .ota-step { text-align:center; font-size:11px; color:var(--muted); }
+  .ota-dot {
+    width:22px; height:22px; border-radius:50%; margin:0 auto 4px auto;
+    border:2px solid #DADCE0; background:#fff; color:#5F6368; font-size:11px; font-weight:700;
+    display:flex; align-items:center; justify-content:center;
+  }
+  .ota-step.active .ota-dot { border-color:var(--chr-primary); background:#E8F0FE; color:var(--chr-primary); }
+  .ota-step.done .ota-dot { border-color:var(--chr-primary); background:var(--chr-primary); color:#fff; }
+  .ota-step.err .ota-dot { border-color:var(--chr-red); background:var(--chr-red); color:#fff; }
+  .ota-track { width:100%; height:8px; background:#E0E3E7; border-radius:2px; overflow:hidden; }
+  .ota-fill { height:100%; width:0%; background:var(--chr-primary); transition:width 0.25s ease; }
+  .ota-fill.running {
+    background:repeating-linear-gradient(-45deg, #1A73E8, #1A73E8 10px, #4285F4 10px, #4285F4 20px);
+    background-size:28px 28px;
+    animation:ota-stripes 0.8s linear infinite;
+  }
+  .ota-fill.ok { background:#188038; }
+  .ota-fill.error { background:var(--chr-red); }
+  @keyframes ota-stripes { from { background-position:0 0; } to { background-position:28px 0; } }
+  .ota-meta-row { display:flex; justify-content:space-between; align-items:center; margin-top:7px; font-size:12px; color:var(--muted); gap:10px; flex-wrap:wrap; }
+  .ota-log {
+    margin-top:10px; background:#202124; color:#E8EAED; font-family:monospace; font-size:11px;
+    padding:10px; border-radius:2px; max-height:175px; overflow-y:auto; white-space:pre-wrap; display:none;
+  }
+  .ota-log.open { display:block; }
+
   .empty { text-align: center; color: var(--muted); padding: 48px 16px; font-size: 14px; }
 </style>
 </head>
@@ -2001,9 +2280,12 @@ let heroIdx = 0;
 let showSystem = false;
 let searchResults = null;
 let layoutMode = localStorage.getItem('superos_layout') || 'tiles';
-let detailRoute = null; // {type: 'app'|'pkg', id: '...'}
+let detailRoute = null;
 let deferredStorePrompt = null;
 let lastProgressDone = true;
+let otaInfo = null;
+let otaState = { running: false, done: true, status: 'idle', stage: 0, stage_label: 'Ready', pct: 0, target_ver: '', reboot_required: false, logs: [] };
+let otaLogsOpen = false;
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
@@ -2059,6 +2341,17 @@ function updateNavHighlight(view) {
   if (nav) nav.classList.add('active');
 }
 
+function updateUpdatesBadge() {
+  const count = upgradable.length + (otaInfo && otaInfo.update_available ? 1 : 0);
+  const b = document.getElementById('badge-updates');
+  if (count > 0) {
+    b.style.display = 'inline-block';
+    b.innerText = count;
+  } else {
+    b.style.display = 'none';
+  }
+}
+
 function parseHash() {
   const h = location.hash || '';
   if (h.startsWith('#/app/')) return { type: 'app', id: decodeURIComponent(h.slice(6)) };
@@ -2099,7 +2392,7 @@ function goBackFromDetail() {
 }
 
 async function init() {
-  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
+  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(), refreshOta(false)]);
   detailRoute = parseHash();
   if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
   else render();
@@ -2123,13 +2416,24 @@ async function refreshUpgradable() {
     upgradable = data.packages || [];
     hostVersion = data.host_version || 'unknown';
     document.getElementById('host-ver').innerText = hostVersion;
-    const b = document.getElementById('badge-updates');
-    if (upgradable.length > 0) {
-      b.style.display = 'inline-block';
-      b.innerText = upgradable.length;
-    } else {
-      b.style.display = 'none';
+    updateUpdatesBadge();
+  } catch (e) {}
+}
+
+async function refreshOta(force=false) {
+  try {
+    const [infoRes, stRes] = await Promise.all([
+      fetch('/api/ota/check' + (force ? '?force=1' : '')),
+      fetch('/api/ota/status'),
+    ]);
+    otaInfo = await infoRes.json();
+    otaState = await stRes.json();
+    if (otaInfo.installed) {
+      hostVersion = otaInfo.installed;
+      document.getElementById('host-ver').innerText = hostVersion;
     }
+    updateUpdatesBadge();
+    if (currentView === 'updates' && !detailRoute) syncOtaPanel();
   } catch (e) {}
 }
 
@@ -2334,14 +2638,9 @@ function render() {
         </div>
         ${upgradable.length ? `<div style="margin-top:16px;">${upgradable.map(u => `<div class="pkg-row"><b>${esc(u.name)}</b><span style="color:#5F6368;font-family:monospace;">${esc(u.version)}</span></div>`).join('')}</div>` : '<div style="margin-top:16px;color:#1A73E8;font-size:13px;">All installed Debian packages are up to date.</div>'}
       </div>
-      <div class="panel">
-        <h3 style="margin:0 0 6px 0;font-weight:500;">ChromiumOS Super Host OTA</h3>
-        <div style="font-size:13px;color:#5F6368;line-height:1.5;">
-          Installed host layer version: <b>${esc(hostVersion)}</b><br>
-          To pull host and wrapper updates from GitHub without touching Debian apps or files, run <code>update-superos</code> in Crosh.
-        </div>
-      </div>
+      <div class="panel" id="ota-panel"></div>
     `;
+    syncOtaPanel();
   }
 }
 
@@ -2444,7 +2743,6 @@ async function openStorePage(type, id) {
   const res = await fetch('/api/details?' + qs);
   const d = await res.json();
 
-  // Pick header tint using deterministic Chromium-friendly deep shade
   const tints = ['#1A73E8', '#174EA6', '#1967D2', '#185ABC', '#283593', '#0277BD'];
   let hash = 0;
   for (let i = 0; i < (d.title || '').length; i++) hash = (hash * 31 + d.title.charCodeAt(i)) | 0;
@@ -2547,7 +2845,6 @@ async function openStorePage(type, id) {
     </div>
   `;
 
-  // Load real screenshots asynchronously so Store Page opens instantly
   if (d.package) {
     try {
       const sres = await fetch('/api/screenshots/' + encodeURIComponent(d.package));
@@ -2641,7 +2938,136 @@ async function pollProgress() {
   } catch (e) {}
 }
 
+function fmtSize(b) {
+  if (!b) return '';
+  if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+  return Math.max(1, Math.round(b / 1024)) + ' KB';
+}
+
+function syncOtaPanel() {
+  const el = document.getElementById('ota-panel');
+  if (!el) return;
+
+  const info = otaInfo || { installed: hostVersion, latest: '', update_available: false, asset_size: 0, published_at: '', notes: '', error: '' };
+  const st = otaState;
+  const labels = ['Check', 'Download', 'Validate', 'Install', 'Finalize'];
+
+  let pillCls = '', pillTxt = 'CHECKING…';
+  if (st.running) { pillCls = 'run'; pillTxt = 'UPDATING'; }
+  else if (st.status === 'error') { pillCls = 'err'; pillTxt = 'FAILED'; }
+  else if (st.reboot_required) { pillCls = 'ok'; pillTxt = 'REBOOT READY'; }
+  else if (info.error) { pillCls = 'err'; pillTxt = 'OFFLINE'; }
+  else if (info.update_available) { pillCls = 'avail'; pillTxt = 'UPDATE AVAILABLE'; }
+  else if (info.latest) { pillCls = 'ok'; pillTxt = 'UP TO DATE'; }
+
+  const fillCls = st.running ? 'running' : (st.status === 'ok' || st.status === 'uptodate' ? 'ok' : (st.status === 'error' ? 'error' : ''));
+  const showBar = st.running || st.status !== 'idle';
+  const pubDate = info.published_at ? info.published_at.slice(0, 10) : '';
+  const sizeTxt = fmtSize(info.asset_size);
+
+  const stepsHtml = labels.map((lbl, idx) => {
+    const n = idx + 1;
+    let cls = '';
+    if (st.status === 'error' && st.stage === n) cls = 'err';
+    else if (st.stage > n || (st.done && (st.status === 'ok' || st.status === 'uptodate') && st.stage >= n)) cls = 'done';
+    else if (st.running && st.stage === n) cls = 'active';
+    const mark = cls === 'done' ? '&#10003;' : (cls === 'err' ? '!' : n);
+    return `<div class="ota-step ${cls}"><div class="ota-dot">${mark}</div>${lbl}</div>`;
+  }).join('');
+
+  el.innerHTML = `
+    <div class="ota-head">
+      <div>
+        <h3 style="margin:0;font-weight:500;">ChromiumOS Super Host OTA <span class="ota-pill ${pillCls}">${pillTxt}</span></h3>
+        <div style="font-size:12px;color:#5F6368;margin-top:3px;">Updates Upstart services, host commands, and wrapper tools without touching Debian apps or files</div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-flat" ${st.running ? 'disabled' : ''} onclick="refreshOta(true)">Check</button>
+        ${info.update_available
+          ? `<button class="btn btn-play" ${st.running ? 'disabled' : ''} onclick="runOta(false)">Update to ${esc(info.latest)}</button>`
+          : `<button class="btn btn-outline" ${st.running ? 'disabled' : ''} onclick="runOta(true)">Reinstall Host</button>`
+        }
+        ${st.reboot_required ? `<button class="btn btn-play" onclick="rebootHost()">Reboot Now</button>` : ''}
+      </div>
+    </div>
+
+    <div class="ota-vers">
+      <span>Installed: <b>${esc(info.installed || hostVersion)}</b></span>
+      <span>Latest on GitHub: <b>${esc(info.latest || '—')}</b></span>
+      ${sizeTxt ? `<span>Bundle: <b>${sizeTxt}</b></span>` : ''}
+      ${pubDate ? `<span>Published: <b>${pubDate}</b></span>` : ''}
+    </div>
+
+    ${info.error ? `<div style="font-size:12px;color:#C5221F;margin-bottom:8px;">GitHub check error: ${esc(info.error)}</div>` : ''}
+    ${info.notes ? `<div class="ota-notes">${esc(info.notes)}</div>` : ''}
+
+    ${showBar ? `
+      <div class="ota-steps">${stepsHtml}</div>
+      <div class="ota-track"><div class="ota-fill ${fillCls}" style="width:${Math.min(100, Math.max(0, Number(st.pct) || 0)).toFixed(1)}%;"></div></div>
+      <div class="ota-meta-row">
+        <span>${esc(st.stage_label || '')}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <b>${(Number(st.pct) || 0).toFixed(0)}%</b>
+          ${st.reboot_required ? `<button class="btn btn-flat" style="padding:3px 8px;font-size:10px;" onclick="restartStoreApi()">Restart Store</button>` : ''}
+          <button class="btn btn-flat" style="padding:3px 8px;font-size:10px;" onclick="toggleOtaLogs()">${otaLogsOpen ? 'Hide Log' : 'Details'}</button>
+        </div>
+      </div>
+      <div class="ota-log ${otaLogsOpen ? 'open' : ''}" id="ota-log-box">${esc((st.logs || []).join('\n'))}</div>
+    ` : ''}
+  `;
+
+  if (otaLogsOpen) {
+    const lb = document.getElementById('ota-log-box');
+    if (lb) lb.scrollTop = lb.scrollHeight;
+  }
+}
+
+function toggleOtaLogs() {
+  otaLogsOpen = !otaLogsOpen;
+  syncOtaPanel();
+}
+
+async function runOta(force=false) {
+  if (force && !confirm('Reinstall the current host OTA bundle from GitHub?')) return;
+  const res = await fetch('/api/ota/update' + (force ? '?force=1' : ''), { method: 'POST' });
+  if (!res.ok) return;
+  otaState.running = true;
+  otaState.done = false;
+  otaState.status = 'running';
+  syncOtaPanel();
+  pollOta();
+}
+
+async function pollOta() {
+  try {
+    const wasRunning = otaState.running;
+    const res = await fetch('/api/ota/status');
+    otaState = await res.json();
+    if (currentView === 'updates' && !detailRoute) syncOtaPanel();
+    if (wasRunning && !otaState.running) {
+      if (otaState.status === 'error') otaLogsOpen = true;
+      await refreshOta(true);
+    }
+  } catch (e) {}
+}
+
+async function restartStoreApi() {
+  await fetch('/api/ota/restart-api', { method: 'POST' });
+  const el = document.getElementById('ota-panel');
+  if (el) el.insertAdjacentHTML('beforeend', '<div style="margin-top:8px;font-size:12px;color:#1A73E8;">Restarting Store service… reloading in 2s.</div>');
+  setTimeout(() => location.reload(), 2200);
+}
+
+async function rebootHost() {
+  if (!confirm('Reboot ChromiumOS Super now to apply updated Upstart services?')) return;
+  await fetch('/api/ota/reboot', { method: 'POST' });
+  document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:Roboto,sans-serif;background:#F1F3F4;color:#202124;"><h2>Rebooting ChromiumOS Super…</h2></div>';
+}
+
 setInterval(pollProgress, 900);
+setInterval(() => {
+  if (otaState.running || (currentView === 'updates' && !detailRoute)) pollOta();
+}, 800);
 init();
 </script>
 </body>
@@ -2716,7 +3142,6 @@ def build_launch_stub(app):
 <script>setTimeout(() => window.close(), 150);</script>
 </body></html>"""
 
-
 # ==============================================================================
 # HTTP REQUEST HANDLER
 # ==============================================================================
@@ -2735,6 +3160,40 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        qs = urllib.parse.parse_qs(parsed.query)
+
+        if parsed.path == "/api/ota/update":
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            started = start_ota_update(force=force)
+            self._send(200 if started else 409, "application/json", json.dumps({"started": started}))
+            return
+
+        if parsed.path == "/api/ota/restart-api":
+            subprocess.Popen(
+                ["sudo", "chroot", "/proc/1/root", "/bin/sh", "-c", "sleep 0.5; restart superos-api"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path == "/api/ota/reboot":
+            subprocess.Popen(
+                ["sudo", "chroot", "/proc/1/root", "/bin/sh", "-c", "sleep 1; /sbin/reboot"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        self._send(404, "text/plain", "Not Found")
 
     def do_GET(self):
         host_header = self.headers.get("Host", "")
@@ -2936,15 +3395,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                         pkgs.append({"name": line.split("/", 1)[0], "version": parts[1] if len(parts) > 1 else ""})
             except Exception:
                 pass
-            host_ver = "unknown"
-            for vf in ("/etc/superos-version", "/proc/1/root/etc/superos-version"):
-                if os.path.isfile(vf):
-                    try:
-                        host_ver = open(vf).read().strip()
-                        break
-                    except Exception:
-                        pass
-            self._send(200, "application/json", json.dumps({"packages": pkgs, "host_version": host_ver}))
+            self._send(200, "application/json", json.dumps({"packages": pkgs, "host_version": _get_host_version()}))
             return
 
         if parsed.path == "/api/update":
@@ -2956,9 +3407,22 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
+        if parsed.path == "/api/ota/check":
+            force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
+            self._send(200, "application/json", json.dumps(check_ota_release(force=force)))
+            return
+
+        if parsed.path == "/api/ota/status":
+            with ota_lock:
+                payload = dict(ota_state)
+                payload["logs"] = list(ota_state["logs"])
+            self._send(200, "application/json", json.dumps(payload))
+            return
+
         if parsed.path == "/api/progress":
             with apt_lock:
                 payload = dict(install_progress)
+                payload["logs"] = list(install_progress["logs"])
             self._send(200, "application/json", json.dumps(payload))
             return
 
