@@ -210,4 +210,27 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/n
     RUN_PREFIX=(dbus-run-session -- "${RUN_PREFIX[@]}")
 fi
 
-exec "${RUN_PREFIX[@]}" sommelier "${SOM_ARGS[@]}" -- env -u WAYLAND_DISPLAY GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb "$@"
+SESSION_TAG="superos_${DISP_NUM}_$$"
+
+exec "${RUN_PREFIX[@]}" sommelier "${SOM_ARGS[@]}" -- \
+    /bin/sh -c '
+        tag="$1"; shift
+        unset WAYLAND_DISPLAY
+        export GDK_BACKEND=x11 QT_QPA_PLATFORM=xcb SUPEROS_SESSION_TAG="$tag"
+        "$@"
+        rc=$?
+        # If the app forked/detached into the background, keep Xwayland alive until its children exit
+        has_children() {
+            for e in /proc/[0-9]*/environ; do
+                p="${e#/proc/}"; p="${p%/environ}"
+                [ "$p" = "$$" ] && continue
+                grep -qa "SUPEROS_SESSION_TAG=$tag" "$e" 2>/dev/null && return 0
+            done
+            return 1
+        }
+        sleep 0.3
+        while has_children; do
+            sleep 1
+        done
+        exit "$rc"
+    ' _ "$SESSION_TAG" "$@"
