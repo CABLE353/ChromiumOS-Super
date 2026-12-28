@@ -926,25 +926,43 @@ main() {
 
     WORK_DIR=$(mktemp -d /tmp/superos-update.XXXXXX)
 
-    echo "[2/5] Downloading host update payload..."
+echo "[2/5] Downloading host update payload..."
     echo "      Source: $ASSET_URL"
-    curl -fL --progress-bar "$ASSET_URL" -o "$WORK_DIR/update.tar.gz"
+    local ATTEMPT EXPECTED_SHA ACTUAL_SHA SHA_OK=false
+    for ATTEMPT in 1 2; do
+        curl -fL --progress-bar -H "Cache-Control: no-cache" -H "Pragma: no-cache" \
+            "$ASSET_URL" -o "$WORK_DIR/update.tar.gz"
 
-    if [ "$SKIP_SHA256" != true ]; then
-        if curl -fsSL "${ASSET_URL}.sha256" -o "$WORK_DIR/update.tar.gz.sha256" 2>/dev/null; then
-            local EXPECTED_SHA ACTUAL_SHA
+        if [ "$SKIP_SHA256" = true ]; then
+            SHA_OK=true
+            break
+        fi
+
+        if curl -fsSL -H "Cache-Control: no-cache" -H "Pragma: no-cache" \
+            "${ASSET_URL}.sha256" -o "$WORK_DIR/update.tar.gz.sha256" 2>/dev/null; then
             EXPECTED_SHA="$(awk '{print $1}' "$WORK_DIR/update.tar.gz.sha256" | head -n1 | tr 'A-F' 'a-f')"
             ACTUAL_SHA="$(sha256sum "$WORK_DIR/update.tar.gz" | awk '{print $1}' | tr 'A-F' 'a-f')"
-            if [ "${#EXPECTED_SHA}" -ne 64 ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
-                echo "ERROR: SHA-256 verification failed! Aborting update (nothing modified)."
-                echo "       Expected: $EXPECTED_SHA"
-                echo "       Actual  : $ACTUAL_SHA"
-                exit 1
+            if [ "${#EXPECTED_SHA}" -eq 64 ] && [ "$EXPECTED_SHA" = "$ACTUAL_SHA" ]; then
+                echo "      SHA-256   : OK"
+                SHA_OK=true
+                break
             fi
-            echo "      SHA-256   : OK"
+            if [ "$ATTEMPT" -eq 1 ]; then
+                log_warn "SHA-256 mismatch on attempt 1 (CDN cache skew); retrying in 3s..."
+                sleep 3
+            fi
         else
             log_warn "No .sha256 sidecar found at ${ASSET_URL}.sha256 (continuing with payload checks)"
+            SHA_OK=true
+            break
         fi
+    done
+
+    if [ "$SHA_OK" != true ]; then
+        echo "ERROR: SHA-256 verification failed! Aborting update (nothing modified)."
+        echo "       Expected: ${EXPECTED_SHA:-none}"
+        echo "       Actual  : ${ACTUAL_SHA:-none}"
+        exit 1
     fi
 
     tar -xzf "$WORK_DIR/update.tar.gz" -C "$WORK_DIR"
