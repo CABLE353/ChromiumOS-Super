@@ -591,11 +591,11 @@ sed -i "s|__GITHUB_REPO__|${SUPEROS_GITHUB_REPO}|g" "$MNT_ROOT/usr/bin/install-s
 chmod 0755 "$MNT_ROOT/usr/bin/install-superos"
 ln -sf /usr/bin/install-superos "$MNT_ROOT/usr/bin/superos-install"
 
-# --- [U4.1b] /usr/bin/update-superos (GitHub OTA: Host Configs & External Tools Only) ---
+# --- [U4.1b] /usr/bin/update-superos (Atomic + Pre-Flight Validated GitHub OTA) ---
 echo "[U4.1b] Writing /usr/bin/update-superos..."
 cat << 'EOF_UPDATE' > "$MNT_ROOT/usr/bin/update-superos"
 #!/bin/bash
-# ChromiumOS Super - Non-Destructive Host & Tooling OTA Updater
+# ChromiumOS Super - Non-Destructive, Atomic & Validated Host OTA Updater
 # Updates host Upstart .conf files, Crosh hooks, /usr/bin/*-superos, and
 # external wrapper tools ONLY. Never touches Debian packages, /home/chronos,
 # or /etc/superos-storage.conf.
@@ -604,53 +604,15 @@ set -euo pipefail
 GITHUB_REPO="__GITHUB_REPO__"
 VERSION_FILE="/etc/superos-version"
 CHROOT="/usr/local/super_os"
-FORCE=false
-CUSTOM_URL=""
 
-while [ $# -gt 0 ]; do
-    case "$1" in
-        --force) FORCE=true; shift ;;
-        --url)   CUSTOM_URL="${2:-}"; shift 2 ;;
-        -h|--help)
-            echo "Usage: sudo update-superos [--force] [--url <tarball-url>]"
-            exit 0
-            ;;
-        *) echo "Unknown argument: $1"; exit 1 ;;
-    esac
-done
-
-[ "$EUID" -eq 0 ] || { echo "ERROR: Run with sudo: sudo update-superos"; exit 1; }
-[ ! -f /etc/debian_version ] || { echo "ERROR: Type 'exit' to return to ChromeOS Host Shell first."; exit 1; }
-
-CURRENT_VER="$(tr -d '\r\n ' < "$VERSION_FILE" 2>/dev/null || echo "none")"
-TARGET_VER="custom"
-ASSET_URL="$CUSTOM_URL"
-
-if [ -z "$ASSET_URL" ]; then
-    echo "[1/4] Checking GitHub Releases ($GITHUB_REPO)..."
-    API_URL="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
-    RELEASE_JSON=$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL")
-
-    TARGET_VER=$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
-    ASSET_URL=$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*superos-host-update\.tar\.gz\)".*/\1/p' | head -n1)
-
-    if [ -z "$TARGET_VER" ] || [ -z "$ASSET_URL" ]; then
-        echo "ERROR: Could not find 'superos-host-update.tar.gz' in the latest GitHub release."
-        exit 1
-    fi
-
-    echo "      Installed : $CURRENT_VER"
-    echo "      Latest    : $TARGET_VER"
-    if [ "$CURRENT_VER" = "$TARGET_VER" ] && [ "$FORCE" != true ]; then
-        echo "[+] Already up to date ($CURRENT_VER). Pass --force to reinstall host files."
-        exit 0
-    fi
-fi
-
-WORK_DIR=$(mktemp -d /tmp/superos-update.XXXXXX)
+WORK_DIR=""
+BACKUP_DIR=""
 ROOT_RW=false
+
 cleanup() {
-    rm -rf "$WORK_DIR" 2>/dev/null || true
+    if [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR" 2>/dev/null || true
+    fi
     if [ "$ROOT_RW" = true ]; then
         sync
         mount -o remount,ro / 2>/dev/null || true
@@ -658,71 +620,419 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[2/4] Downloading host update payload..."
-echo "      Source: $ASSET_URL"
-curl -fL --progress-bar "$ASSET_URL" -o "$WORK_DIR/update.tar.gz"
-tar -xzf "$WORK_DIR/update.tar.gz" -C "$WORK_DIR"
+log_err()  { echo "  [FAIL] $*" >&2; }
+log_warn() { echo "  [WARN] $*" >&2; }
 
-PAYLOAD="$WORK_DIR/superos-host-update"
-[ -d "$PAYLOAD" ] || { echo "ERROR: Invalid update archive (missing superos-host-update/ folder)."; exit 1; }
-[ -f "$PAYLOAD/VERSION" ] && TARGET_VER="$(tr -d '\r\n ' < "$PAYLOAD/VERSION")"
-
-echo "[3/4] Remounting ChromeOS root read-write & updating host configs/tools..."
-mount -o remount,rw /
-ROOT_RW=true
-
-if [ -d "$PAYLOAD/host/etc/init" ]; then
-    cp -f "$PAYLOAD/host/etc/init"/superos-*.conf /etc/init/
-    chmod 0644 /etc/init/superos-*.conf
-fi
-
-if [ -f "$PAYLOAD/host/etc/profile.d/99-superos-shell.sh" ]; then
-    cp -f "$PAYLOAD/host/etc/profile.d/99-superos-shell.sh" /etc/profile.d/99-superos-shell.sh
-    chmod 0644 /etc/profile.d/99-superos-shell.sh
-fi
-
-for cmd in install-superos update-superos; do
-    if [ -f "$PAYLOAD/host/usr/bin/$cmd" ]; then
-        cp -f "$PAYLOAD/host/usr/bin/$cmd" "/usr/bin/$cmd"
-        chmod 0755 "/usr/bin/$cmd"
+atomic_install() {
+    local src="$1" dst="$2" mode="$3"
+    local tmp="${dst}.superos-tmp.$$"
+    if cp -f "$src" "$tmp" && chmod "$mode" "$tmp" && mv -f "$tmp" "$dst"; then
+        return 0
     fi
-done
-ln -sf /usr/bin/install-superos /usr/bin/superos-install
+    rm -f "$tmp" 2>/dev/null || true
+    return 1
+}
 
-if [ -d "$CHROOT/usr/local/bin" ]; then
-    for tool in super super-bridge.py update-superos superos-fix-bwrap superos-audio-feeder.py; do
-        if [ -f "$PAYLOAD/debian-tools/$tool" ]; then
-            cp -f "$PAYLOAD/debian-tools/$tool" "$CHROOT/usr/local/bin/$tool"
-            chmod 0755 "$CHROOT/usr/local/bin/$tool"
+check_no_crlf() {
+    local file="$1" label="$2"
+    if LC_ALL=C grep -q $'\r' "$file"; then
+        log_err "$label: contains Windows CRLF line endings"
+        return 1
+    fi
+    return 0
+}
+
+check_bash_file() {
+    local file="$1" label="$2" err_file="${WORK_DIR}/bash_chk.err"
+    [ -s "$file" ] || { log_err "$label: file is empty"; return 1; }
+    check_no_crlf "$file" "$label" || return 1
+    if ! bash -n "$file" 2>"$err_file"; then
+        log_err "$label: bash syntax error: $(head -n 3 "$err_file" | tr '\n' ' ')"
+        return 1
+    fi
+    if command -v shellcheck >/dev/null 2>&1; then
+        if ! shellcheck -S error "$file" 2>"$err_file"; then
+            log_err "$label: shellcheck error: $(head -n 3 "$err_file" | tr '\n' ' ')"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+check_upstart_file() {
+    local conf="$1" label="$2"
+    [ -s "$conf" ] || { log_err "$label: file is empty"; return 1; }
+    check_no_crlf "$conf" "$label" || return 1
+    if ! grep -qE '^[[:space:]]*start on[[:space:]]+' "$conf"; then
+        log_err "$label: missing 'start on' directive"
+        return 1
+    fi
+
+    local tmpdir block_file block_count=0
+    tmpdir=$(mktemp -d "${WORK_DIR}/upstart_chk.XXXXXX")
+
+    if ! awk -v outdir="$tmpdir" '
+        BEGIN { in_blk = 0; blk = 0 }
+        /^[[:space:]]*((pre-start|post-start|pre-stop|post-stop)[[:space:]]+)?script[[:space:]]*$/ {
+            if (in_blk) {
+                print "nested script block at line " NR > "/dev/stderr"
+                exit 2
+            }
+            in_blk = 1
+            blk++
+            out = outdir "/block_" blk ".sh"
+            next
+        }
+        /^[[:space:]]*end script[[:space:]]*$/ {
+            if (!in_blk) {
+                print "stray end script at line " NR > "/dev/stderr"
+                exit 3
+            }
+            in_blk = 0
+            close(out)
+            next
+        }
+        in_blk { print >> out }
+        END {
+            if (in_blk) {
+                print "unclosed script block " blk > "/dev/stderr"
+                exit 4
+            }
+        }
+    ' "$conf" 2>"$tmpdir/awk.err"; then
+        log_err "$label: Upstart block structure error: $(cat "$tmpdir/awk.err")"
+        rm -rf "$tmpdir"
+        return 1
+    fi
+
+    for block_file in "$tmpdir"/block_*.sh; do
+        [ -f "$block_file" ] || continue
+        block_count=$((block_count + 1))
+        if ! sh -n "$block_file" 2>"$tmpdir/sh.err"; then
+            log_err "$label (${block_file##*/}): POSIX sh syntax error: $(head -n 3 "$tmpdir/sh.err" | tr '\n' ' ')"
+            rm -rf "$tmpdir"
+            return 1
         fi
     done
-    if [ -x "$CHROOT/usr/bin/bwrap" ] && ! grep -aq "setuid use of bubblewrap is not supported" "$CHROOT/usr/bin/bwrap" 2>/dev/null; then
-        chmod u+s "$CHROOT/usr/bin/bwrap" || true
+
+    rm -rf "$tmpdir"
+    if [ "$block_count" -eq 0 ] && ! grep -qE '^[[:space:]]*exec[[:space:]]+' "$conf"; then
+        log_err "$label: no script block or exec directive found"
+        return 1
     fi
-fi
+    return 0
+}
 
-touch /etc/chrome_dev.conf
-grep -qxF -- "--enable-hardware-overlays=" /etc/chrome_dev.conf || \
-    printf '\n--enable-hardware-overlays=\n' >> /etc/chrome_dev.conf
-chmod 0644 /etc/chrome_dev.conf
+check_python_file() {
+    local pyfile="$1" label="$2" err_file="${WORK_DIR}/py_chk.err"
+    [ -s "$pyfile" ] || { log_err "$label: file is empty"; return 1; }
+    check_no_crlf "$pyfile" "$label" || return 1
 
-if [ -x "$PAYLOAD/apply-splash.sh" ]; then
-    bash "$PAYLOAD/apply-splash.sh" "$PAYLOAD" || true
-fi
+    if command -v python3 >/dev/null 2>&1; then
+        if ! python3 -c 'import ast, sys; ast.parse(sys.stdin.buffer.read(), filename=sys.argv[1])' "$label" < "$pyfile" 2>"$err_file"; then
+            log_err "$label: Python syntax error: $(tail -n 3 "$err_file" | tr '\n' ' ')"
+            return 1
+        fi
+    elif [ -x "$CHROOT/usr/bin/python3" ]; then
+        if ! chroot "$CHROOT" /usr/bin/python3 -c 'import ast, sys; ast.parse(sys.stdin.buffer.read(), filename=sys.argv[1])' "$label" < "$pyfile" 2>"$err_file"; then
+            log_err "$label: Python syntax error: $(tail -n 3 "$err_file" | tr '\n' ' ')"
+            return 1
+        fi
+    else
+        log_warn "$label: python3 unavailable on host/chroot; skipping AST syntax check"
+    fi
 
-echo "$TARGET_VER" > "$VERSION_FILE"
-chmod 0644 "$VERSION_FILE"
-[ -d "$CHROOT/etc" ] && cp -f "$VERSION_FILE" "$CHROOT/etc/superos-version" && chmod 0644 "$CHROOT/etc/superos-version" || true
+    if grep -qE '^[[:space:]]*sudo[[:space:]]+chmod[[:space:]]+[0-7]' "$pyfile"; then
+        log_err "$label: detected stray shell paste artifact ('sudo chmod ...')"
+        return 1
+    fi
+    return 0
+}
 
-echo "[4/4] Syncing and remounting ChromeOS root read-only..."
-sync
-mount -o remount,ro /
-ROOT_RW=false
+validate_payload() {
+    local payload="$1" errs=0 rel f placeholder
+    placeholder="__GITHUB""_REPO__"
 
-echo ""
-echo "[+] SuperOS host & external tools updated to $TARGET_VER!"
-echo "    Your Debian rootfs, Steam, and user files were NOT touched."
-echo "    Run 'sudo reboot' to reload updated Upstart services."
+    for rel in \
+        "host/usr/bin/install-superos" \
+        "host/usr/bin/update-superos" \
+        "host/etc/profile.d/99-superos-shell.sh" \
+        "host/etc/init/superos-core.conf" \
+        "host/etc/init/superos-api.conf" \
+        "host/etc/init/superos-audio.conf" \
+        "debian-tools/super" \
+        "debian-tools/update-superos" \
+        "VERSION"; do
+        if [ ! -s "$payload/$rel" ]; then
+            log_err "Missing or empty required file: $rel"
+            errs=$((errs + 1))
+        fi
+    done
+
+    if [ -s "$payload/VERSION" ]; then
+        local pv
+        pv="$(tr -d '\r\n ' < "$payload/VERSION")"
+        if ! printf '%s' "$pv" | grep -qE '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
+            log_err "VERSION tag looks malformed: '$pv'"
+            errs=$((errs + 1))
+        fi
+    fi
+
+    for rel in \
+        "host/usr/bin/install-superos" \
+        "host/usr/bin/update-superos" \
+        "host/etc/profile.d/99-superos-shell.sh" \
+        "debian-tools/super" \
+        "debian-tools/update-superos" \
+        "debian-tools/superos-fix-bwrap" \
+        "apply-splash.sh"; do
+        [ -f "$payload/$rel" ] || continue
+        check_bash_file "$payload/$rel" "$rel" || errs=$((errs + 1))
+    done
+
+    for f in "$payload/host/usr/bin"/*; do
+        [ -f "$f" ] || continue
+        if grep -qF "$placeholder" "$f"; then
+            log_err "host/usr/bin/${f##*/}: unreplaced placeholder token found"
+            errs=$((errs + 1))
+        fi
+    done
+
+    for f in "$payload/host/etc/init"/superos-*.conf; do
+        [ -f "$f" ] || continue
+        check_upstart_file "$f" "host/etc/init/${f##*/}" || errs=$((errs + 1))
+    done
+
+    for f in "$payload/debian-tools"/*.py; do
+        [ -f "$f" ] || continue
+        check_python_file "$f" "debian-tools/${f##*/}" || errs=$((errs + 1))
+    done
+
+    # Logical invariants tailored to ChromiumOS Super
+    if [ -f "$payload/host/etc/init/superos-core.conf" ]; then
+        if ! grep -q 'ln -sf /run/shill/resolv\.conf' "$payload/host/etc/init/superos-core.conf" || \
+           grep -qE '/proc/self/mounts.*resolv\.conf' "$payload/host/etc/init/superos-core.conf"; then
+            log_err "superos-core.conf: DNS symlink (/run/shill/resolv.conf -> etc/resolv.conf) looks broken"
+            errs=$((errs + 1))
+        fi
+    fi
+    if [ -f "$payload/host/etc/init/superos-api.conf" ]; then
+        if ! grep -q '18000:18999' "$payload/host/etc/init/superos-api.conf" || \
+           ! grep -q '8765' "$payload/host/etc/init/superos-api.conf"; then
+            log_err "superos-api.conf: missing expected 18000:18999 -> 8765 redirect"
+            errs=$((errs + 1))
+        fi
+    fi
+    if [ -f "$payload/host/etc/init/superos-audio.conf" ]; then
+        if ! grep -q 'cras_test_client' "$payload/host/etc/init/superos-audio.conf"; then
+            log_err "superos-audio.conf: missing cras_test_client feeder"
+            errs=$((errs + 1))
+        fi
+    fi
+    if [ -f "$payload/host/usr/bin/update-superos" ]; then
+        if ! grep -q 'remount,ro /' "$payload/host/usr/bin/update-superos" || \
+           ! grep -q 'mv -f' "$payload/host/usr/bin/update-superos"; then
+            log_err "host/usr/bin/update-superos: missing read-only remount or atomic mv -f guard"
+            errs=$((errs + 1))
+        fi
+    fi
+    if [ -f "$payload/debian-tools/super-bridge.py" ]; then
+        if ! grep -q '8765' "$payload/debian-tools/super-bridge.py"; then
+            log_err "debian-tools/super-bridge.py: missing port 8765 server binding"
+            errs=$((errs + 1))
+        fi
+    fi
+    if [ -f "$payload/debian-tools/superos-audio-feeder.py" ]; then
+        if ! grep -q 'playback\.pcm' "$payload/debian-tools/superos-audio-feeder.py"; then
+            log_err "debian-tools/superos-audio-feeder.py: missing playback.pcm FIFO reference"
+            errs=$((errs + 1))
+        fi
+    fi
+
+    [ "$errs" -eq 0 ]
+}
+
+backup_host_files() {
+    BACKUP_DIR="$WORK_DIR/backup"
+    mkdir -p "$BACKUP_DIR/init" "$BACKUP_DIR/bin"
+    local f
+    for f in /etc/init/superos-*.conf; do
+        [ -f "$f" ] && cp -af "$f" "$BACKUP_DIR/init/" || true
+    done
+    [ -f /etc/profile.d/99-superos-shell.sh ] && cp -af /etc/profile.d/99-superos-shell.sh "$BACKUP_DIR/" || true
+    for f in install-superos update-superos; do
+        [ -f "/usr/bin/$f" ] && cp -af "/usr/bin/$f" "$BACKUP_DIR/bin/" || true
+    done
+    [ -f "$VERSION_FILE" ] && cp -af "$VERSION_FILE" "$BACKUP_DIR/superos-version" || true
+}
+
+restore_backup() {
+    [ -n "$BACKUP_DIR" ] && [ -d "$BACKUP_DIR" ] || return 0
+    echo "[!] Restoring previous host files from backup..." >&2
+    local f
+    for f in "$BACKUP_DIR/init"/superos-*.conf; do
+        [ -f "$f" ] && atomic_install "$f" "/etc/init/${f##*/}" 0644 || true
+    done
+    [ -f "$BACKUP_DIR/99-superos-shell.sh" ] && atomic_install "$BACKUP_DIR/99-superos-shell.sh" /etc/profile.d/99-superos-shell.sh 0644 || true
+    for f in install-superos update-superos; do
+        [ -f "$BACKUP_DIR/bin/$f" ] && atomic_install "$BACKUP_DIR/bin/$f" "/usr/bin/$f" 0755 || true
+    done
+    [ -f "$BACKUP_DIR/superos-version" ] && atomic_install "$BACKUP_DIR/superos-version" "$VERSION_FILE" 0644 || true
+}
+
+main() {
+    local FORCE=false CUSTOM_URL="" SKIP_SHA256=false
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --force)       FORCE=true; shift ;;
+            --url)         CUSTOM_URL="${2:-}"; shift 2 ;;
+            --skip-sha256) SKIP_SHA256=true; shift ;;
+            -h|--help)
+                echo "Usage: sudo update-superos [--force] [--url <tarball-url>] [--skip-sha256]"
+                exit 0
+                ;;
+            *) echo "Unknown argument: $1"; exit 1 ;;
+        esac
+    done
+
+    [ "$EUID" -eq 0 ] || { echo "ERROR: Run with sudo: sudo update-superos"; exit 1; }
+    [ ! -f /etc/debian_version ] || { echo "ERROR: Type 'exit' to return to ChromeOS Host Shell first."; exit 1; }
+
+    local CURRENT_VER TARGET_VER ASSET_URL
+    CURRENT_VER="$(tr -d '\r\n ' < "$VERSION_FILE" 2>/dev/null || echo "none")"
+    TARGET_VER="custom"
+    ASSET_URL="$CUSTOM_URL"
+
+    if [ -z "$ASSET_URL" ]; then
+        echo "[1/5] Checking GitHub Releases ($GITHUB_REPO)..."
+        local API_URL="https://api.github.com/repos/${GITHUB_REPO}/releases/latest"
+        local RELEASE_JSON
+        RELEASE_JSON=$(curl -fsSL -H "Accept: application/vnd.github+json" "$API_URL")
+
+        TARGET_VER=$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+        ASSET_URL=$(printf '%s\n' "$RELEASE_JSON" | sed -n 's/.*"browser_download_url"[[:space:]]*:[[:space:]]*"\([^"]*superos-host-update\.tar\.gz\)".*/\1/p' | head -n1)
+
+        if [ -z "$TARGET_VER" ] || [ -z "$ASSET_URL" ]; then
+            echo "ERROR: Could not find 'superos-host-update.tar.gz' in the latest GitHub release."
+            exit 1
+        fi
+
+        echo "      Installed : $CURRENT_VER"
+        echo "      Latest    : $TARGET_VER"
+        if [ "$CURRENT_VER" = "$TARGET_VER" ] && [ "$FORCE" != true ]; then
+            echo "[+] Already up to date ($CURRENT_VER). Pass --force to reinstall host files."
+            exit 0
+        fi
+    fi
+
+    WORK_DIR=$(mktemp -d /tmp/superos-update.XXXXXX)
+
+    echo "[2/5] Downloading host update payload..."
+    echo "      Source: $ASSET_URL"
+    curl -fL --progress-bar "$ASSET_URL" -o "$WORK_DIR/update.tar.gz"
+
+    if [ "$SKIP_SHA256" != true ]; then
+        if curl -fsSL "${ASSET_URL}.sha256" -o "$WORK_DIR/update.tar.gz.sha256" 2>/dev/null; then
+            local EXPECTED_SHA ACTUAL_SHA
+            EXPECTED_SHA="$(awk '{print $1}' "$WORK_DIR/update.tar.gz.sha256" | head -n1 | tr 'A-F' 'a-f')"
+            ACTUAL_SHA="$(sha256sum "$WORK_DIR/update.tar.gz" | awk '{print $1}' | tr 'A-F' 'a-f')"
+            if [ "${#EXPECTED_SHA}" -ne 64 ] || [ "$EXPECTED_SHA" != "$ACTUAL_SHA" ]; then
+                echo "ERROR: SHA-256 verification failed! Aborting update (nothing modified)."
+                echo "       Expected: $EXPECTED_SHA"
+                echo "       Actual  : $ACTUAL_SHA"
+                exit 1
+            fi
+            echo "      SHA-256   : OK"
+        else
+            log_warn "No .sha256 sidecar found at ${ASSET_URL}.sha256 (continuing with payload checks)"
+        fi
+    fi
+
+    tar -xzf "$WORK_DIR/update.tar.gz" -C "$WORK_DIR"
+    local PAYLOAD="$WORK_DIR/superos-host-update"
+    [ -d "$PAYLOAD" ] || { echo "ERROR: Invalid update archive (missing superos-host-update/ folder)."; exit 1; }
+    [ -f "$PAYLOAD/VERSION" ] && TARGET_VER="$(tr -d '\r\n ' < "$PAYLOAD/VERSION")"
+
+    echo "[3/5] Running pre-flight syntax & logical checks (before touching /)..."
+    if ! validate_payload "$PAYLOAD"; then
+        echo ""
+        echo "ERROR: Pre-flight validation FAILED for $TARGET_VER."
+        echo "       Update aborted. Your system was NOT modified."
+        exit 1
+    fi
+    echo "      Validation: PASSED ($TARGET_VER)"
+
+    echo "[4/5] Remounting ChromeOS root read-write & applying files atomically..."
+    mount -o remount,rw /
+    ROOT_RW=true
+    backup_host_files
+
+    local f cmd tool
+    if [ -d "$PAYLOAD/host/etc/init" ]; then
+        for f in "$PAYLOAD/host/etc/init"/superos-*.conf; do
+            [ -f "$f" ] || continue
+            atomic_install "$f" "/etc/init/${f##*/}" 0644
+        done
+    fi
+
+    if [ -f "$PAYLOAD/host/etc/profile.d/99-superos-shell.sh" ]; then
+        atomic_install "$PAYLOAD/host/etc/profile.d/99-superos-shell.sh" /etc/profile.d/99-superos-shell.sh 0644
+    fi
+
+    for cmd in install-superos update-superos; do
+        if [ -f "$PAYLOAD/host/usr/bin/$cmd" ]; then
+            atomic_install "$PAYLOAD/host/usr/bin/$cmd" "/usr/bin/$cmd" 0755
+        fi
+    done
+    ln -sf /usr/bin/install-superos /usr/bin/superos-install
+
+    if [ -d "$CHROOT/usr/local/bin" ]; then
+        for tool in super super-bridge.py update-superos superos-fix-bwrap superos-audio-feeder.py; do
+            if [ -f "$PAYLOAD/debian-tools/$tool" ]; then
+                atomic_install "$PAYLOAD/debian-tools/$tool" "$CHROOT/usr/local/bin/$tool" 0755
+            fi
+        done
+        if [ -x "$CHROOT/usr/bin/bwrap" ] && ! grep -aq "setuid use of bubblewrap is not supported" "$CHROOT/usr/bin/bwrap" 2>/dev/null; then
+            chmod u+s "$CHROOT/usr/bin/bwrap" || true
+        fi
+    fi
+
+    touch /etc/chrome_dev.conf
+    grep -qxF -- "--enable-hardware-overlays=" /etc/chrome_dev.conf || \
+        printf '\n--enable-hardware-overlays=\n' >> /etc/chrome_dev.conf
+    chmod 0644 /etc/chrome_dev.conf
+
+    if [ -x "$PAYLOAD/apply-splash.sh" ]; then
+        bash "$PAYLOAD/apply-splash.sh" "$PAYLOAD" || true
+    fi
+
+    # Post-install self-check with automatic rollback on failure
+    if ! bash -n /usr/bin/update-superos /usr/bin/install-superos /etc/profile.d/99-superos-shell.sh; then
+        log_err "Post-install syntax check failed!"
+        restore_backup
+        exit 1
+    fi
+
+    echo "$TARGET_VER" > "${VERSION_FILE}.superos-tmp.$$"
+    chmod 0644 "${VERSION_FILE}.superos-tmp.$$"
+    mv -f "${VERSION_FILE}.superos-tmp.$$" "$VERSION_FILE"
+    if [ -d "$CHROOT/etc" ]; then
+        atomic_install "$VERSION_FILE" "$CHROOT/etc/superos-version" 0644 || true
+    fi
+
+    echo "[5/5] Syncing and remounting ChromeOS root read-only..."
+    sync
+    mount -o remount,ro /
+    ROOT_RW=false
+
+    echo ""
+    echo "[+] SuperOS host & external tools updated to $TARGET_VER!"
+    echo "    Your Debian rootfs, Steam, and user files were NOT touched."
+    echo "    Run 'sudo reboot' to reload updated Upstart services."
+}
+
+main "$@"
 EOF_UPDATE
 
 sed -i "s|__GITHUB_REPO__|${SUPEROS_GITHUB_REPO}|g" "$MNT_ROOT/usr/bin/update-superos"
