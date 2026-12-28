@@ -1,6 +1,7 @@
 #!/bin/bash
 # ChromiumOS Super - Sommelier X11 & Native Wayland Application Wrapper
 
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/games:/usr/games:/var/lib/flatpak/exports/bin:/home/chronos/.local/bin:${PATH:-}"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/1000}"
 export PULSE_SERVER="${PULSE_SERVER:-unix:/run/superos-audio/pulse.sock}"
 
@@ -62,7 +63,6 @@ ensure_dbus() {
     uid="$(id -u)"
     bus_sock="/run/user/${uid}/bus"
 
-    # Respect an existing custom session bus (e.g. caller used dbus-run-session)
     if [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ "$DBUS_SESSION_BUS_ADDRESS" != "unix:path=${bus_sock}" ]; then
         return 0
     fi
@@ -84,6 +84,25 @@ ensure_dbus() {
     return 1
 }
 
+alloc_display() {
+    local n=0 res_pid
+    while :; do
+        if [ -f "/tmp/.superos-x-res-${n}" ]; then
+            res_pid="$(cat "/tmp/.superos-x-res-${n}" 2>/dev/null || true)"
+            if [ -z "$res_pid" ] || ! kill -0 "$res_pid" 2>/dev/null; then
+                rm -f "/tmp/.superos-x-res-${n}"
+            fi
+        fi
+        if [ ! -e "/tmp/.X${n}-lock" ] && [ ! -S "/tmp/.X11-unix/X${n}" ] && [ ! -e "/tmp/.superos-x-res-${n}" ]; then
+            break
+        fi
+        n=$((n + 1))
+    done
+    # Keep $$ alive via exec sommelier so the slot stays reserved until exit
+    echo "$$" > "/tmp/.superos-x-res-${n}"
+    DISP_NUM="$n"
+}
+
 MODE="x11"
 USE_SW="${SUPER_SW:-0}"
 DRM_DEV=""
@@ -102,6 +121,7 @@ while [ $# -gt 0 ]; do
             BWRAP_TEST="$(/usr/bin/bwrap --ro-bind / / /bin/true >/dev/null 2>&1 && echo "OK" || echo "NEEDS FIX (run superos-fix-bwrap)")"
             echo "DRM Device : $DET_DEV ($DET_DRV)"
             echo "Sommelier  : $(command -v sommelier || echo "MISSING")"
+            echo "Steam      : $(command -v steam || echo "not installed")"
             echo "bwrap      : $(stat -c '%A %n' /usr/bin/bwrap 2>/dev/null || echo "MISSING") [$BWRAP_TEST]"
             echo "PulseAudio : $PA_STATE"
             echo "SessionBus : $DBUS_STATE"
@@ -165,9 +185,15 @@ if [ ! -d /tmp/.X11-unix ]; then
 fi
 
 DISP_NUM=0
-while [ -e "/tmp/.X${DISP_NUM}-lock" ] || [ -S "/tmp/.X11-unix/X${DISP_NUM}" ]; do
-    DISP_NUM=$((DISP_NUM + 1))
-done
+LOCK_FILE="/tmp/.superos-disp.lock"
+if command -v flock >/dev/null 2>&1 && exec 9>"$LOCK_FILE" 2>/dev/null; then
+    chmod 0666 "$LOCK_FILE" 2>/dev/null || true
+    flock -w 3 9 || true
+    alloc_display
+    exec 9>&-
+else
+    alloc_display
+fi
 
 SOM_ARGS=(
     -X
