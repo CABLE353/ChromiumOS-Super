@@ -807,7 +807,6 @@ validate_payload() {
         check_python_file "$f" "debian-tools/${f##*/}" || errs=$((errs + 1))
     done
 
-    # Logical invariants tailored to ChromiumOS Super
     if [ -f "$payload/host/etc/init/superos-core.conf" ]; then
         if ! grep -q 'ln -sf /run/shill/resolv\.conf' "$payload/host/etc/init/superos-core.conf" || \
            grep -qE '/proc/self/mounts.*resolv\.conf' "$payload/host/etc/init/superos-core.conf"; then
@@ -1006,7 +1005,6 @@ main() {
         bash "$PAYLOAD/apply-splash.sh" "$PAYLOAD" || true
     fi
 
-    # Post-install self-check with automatic rollback on failure
     if ! bash -n /usr/bin/update-superos /usr/bin/install-superos /etc/profile.d/99-superos-shell.sh; then
         log_err "Post-install syntax check failed!"
         restore_backup
@@ -1022,13 +1020,47 @@ main() {
 
     echo "[5/5] Syncing and remounting ChromeOS root read-only..."
     sync
-    mount -o remount,ro /
+    rm -rf "$WORK_DIR" 2>/dev/null || true
+    WORK_DIR=""
     ROOT_RW=false
+    trap - EXIT
 
-    echo ""
-    echo "[+] SuperOS host & external tools updated to $TARGET_VER!"
-    echo "    Your Debian rootfs, Steam, and user files were NOT touched."
-    echo "    Run 'sudo reboot' to reload updated Upstart services."
+    # exec closes Bash's O_CLOEXEC script FD (255) on the replaced old binary so
+    # `mount -o remount,ro /` doesn't hit EBUSY (exit code 32).
+    exec /bin/sh -c '
+        ver="$1"
+        ok=0
+        for _ in 1 2 3; do
+            if mount -o remount,ro / 2>/tmp/superos-remount.err; then
+                ok=1
+                break
+            fi
+            sleep 0.5
+        done
+        if [ "$ok" -eq 1 ]; then
+            rm -f /tmp/superos-remount.err 2>/dev/null || true
+            echo ""
+            echo "[+] SuperOS host & external tools updated to $ver!"
+            echo "    Your Debian rootfs, Steam, and user files were NOT touched."
+            echo "    Run: sudo reboot (to reload updated Upstart services)."
+            exit 0
+        else
+            echo "  [WARN] Could not remount / read-only yet: $(tr "\n" " " < /tmp/superos-remount.err)" >&2
+            rm -f /tmp/superos-remount.err 2>/dev/null || true
+            for fd in /proc/[0-9]*/fd/*; do
+                tgt=$(readlink "$fd" 2>/dev/null) || continue
+                case "$tgt" in
+                    "/usr/bin/"*|"/etc/"*|"/lib"*|"/sbin/"*)
+                        case "$tgt" in *"(deleted)"*) echo "    $fd -> $tgt" ;; esac
+                        ;;
+                esac
+            done | head -n 8 >&2
+            echo "  [WARN] All files were installed and synced; reboot to remount / read-only." >&2
+            echo ""
+            echo "[+] SuperOS host & external tools updated to $ver (reboot recommended to finish RO remount)."
+            exit 0
+        fi
+    ' _ "$TARGET_VER"
 }
 
 main "$@"
