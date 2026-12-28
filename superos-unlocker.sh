@@ -668,48 +668,47 @@ check_upstart_file() {
         return 1
     fi
 
-    local tmpdir block_file block_count=0
+    local tmpdir block_file="" in_blk=0 block_count=0 line_no=0 line trimmed bf
     tmpdir=$(mktemp -d "${WORK_DIR}/upstart_chk.XXXXXX")
 
-    if ! awk -v outdir="$tmpdir" '
-        BEGIN { in_blk = 0; blk = 0 }
-        /^[[:space:]]*((pre-start|post-start|pre-stop|post-stop)[[:space:]]+)?script[[:space:]]*$/ {
-            if (in_blk) {
-                print "nested script block at line " NR > "/dev/stderr"
-                exit 2
-            }
-            in_blk = 1
-            blk++
-            out = outdir "/block_" blk ".sh"
-            next
-        }
-        /^[[:space:]]*end script[[:space:]]*$/ {
-            if (!in_blk) {
-                print "stray end script at line " NR > "/dev/stderr"
-                exit 3
-            }
-            in_blk = 0
-            close(out)
-            next
-        }
-        in_blk { print >> out }
-        END {
-            if (in_blk) {
-                print "unclosed script block " blk > "/dev/stderr"
-                exit 4
-            }
-        }
-    ' "$conf" 2>"$tmpdir/awk.err"; then
-        log_err "$label: Upstart block structure error: $(cat "$tmpdir/awk.err")"
+    while IFS= read -r line || [ -n "$line" ]; do
+        line_no=$((line_no + 1))
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+
+        if [[ "$trimmed" =~ ^((pre-start|post-start|pre-stop|post-stop)[[:space:]]+)?script$ ]]; then
+            if [ "$in_blk" -eq 1 ]; then
+                log_err "$label: Upstart block structure error: nested script block at line $line_no"
+                rm -rf "$tmpdir"
+                return 1
+            fi
+            in_blk=1
+            block_count=$((block_count + 1))
+            block_file="${tmpdir}/block_${block_count}.sh"
+            : > "$block_file"
+        elif [[ "$trimmed" =~ ^end[[:space:]]+script$ ]]; then
+            if [ "$in_blk" -eq 0 ]; then
+                log_err "$label: Upstart block structure error: stray 'end script' at line $line_no"
+                rm -rf "$tmpdir"
+                return 1
+            fi
+            in_blk=0
+            block_file=""
+        elif [ "$in_blk" -eq 1 ]; then
+            printf '%s\n' "$line" >> "$block_file"
+        fi
+    done < "$conf"
+
+    if [ "$in_blk" -eq 1 ]; then
+        log_err "$label: Upstart block structure error: unclosed script block $block_count"
         rm -rf "$tmpdir"
         return 1
     fi
 
-    for block_file in "$tmpdir"/block_*.sh; do
-        [ -f "$block_file" ] || continue
-        block_count=$((block_count + 1))
-        if ! sh -n "$block_file" 2>"$tmpdir/sh.err"; then
-            log_err "$label (${block_file##*/}): POSIX sh syntax error: $(head -n 3 "$tmpdir/sh.err" | tr '\n' ' ')"
+    for bf in "$tmpdir"/block_*.sh; do
+        [ -f "$bf" ] || continue
+        if ! sh -n "$bf" 2>"$tmpdir/sh.err"; then
+            log_err "$label (${bf##*/}): POSIX sh syntax error: $(head -n 3 "$tmpdir/sh.err" | tr '\n' ' ')"
             rm -rf "$tmpdir"
             return 1
         fi
