@@ -1635,7 +1635,23 @@ STORE_HTML = r"""<!DOCTYPE html>
   .ota-pill.ok { background:#E6F4EA; color:#137333; }
   .ota-pill.run { background:#FEF7E0; color:#B06000; }
   .ota-pill.err { background:#FCE8E6; color:#C5221F; }
-  .ota-vers { display:flex; gap:18px; flex-wrap:wrap; margin:14px 0 6px 0; font-size:13px; color:#3C4043; }
+  .ota-vers { display:flex; gap:18px; flex-wrap:wrap; margin:14px 0 6px 0; font-size:13px; color:#3C4043; align-items:center; }
+  .ota-checked-ts { font-size:11px; color:var(--muted); margin-left:auto; }
+  .ota-checking-bar {
+    margin:10px 0 6px 0; padding:10px 12px; background:var(--chr-tint); border-radius:2px;
+    font-size:12px; color:var(--chr-tint-text); font-weight:500;
+  }
+  .ota-indet-track { width:100%; height:4px; background:#D2E3FC; border-radius:2px; overflow:hidden; margin-top:8px; position:relative; }
+  .ota-indet-fill {
+    position:absolute; top:0; bottom:0; width:38%; background:var(--chr-primary); border-radius:2px;
+    animation:ota-slide 1.05s ease-in-out infinite;
+  }
+  @keyframes ota-slide { 0% { left:-38%; } 100% { left:100%; } }
+  .ota-spin {
+    display:inline-block; width:11px; height:11px; border:2px solid #BDC1C6; border-top-color:var(--chr-primary);
+    border-radius:50%; animation:ota-rot 0.7s linear infinite; vertical-align:-1px; margin-right:6px;
+  }
+  @keyframes ota-rot { to { transform:rotate(360deg); } }
   .ota-notes {
     margin:10px 0 14px 0; padding:10px 14px; background:#F8F9FA; border-left:3px solid var(--chr-primary);
     font-size:12px; color:#3C4043; white-space:pre-wrap; line-height:1.5; max-height:110px; overflow-y:auto;
@@ -1762,13 +1778,25 @@ let lastProgressDone = true;
 let otaInfo = null;
 let otaState = { running: false, done: true, status: 'idle', stage: 0, stage_label: 'Ready', pct: 0, target_ver: '', reboot_required: false, logs: [] };
 let otaLogsOpen = false;
+let otaChecking = false;
+let otaLastChecked = "";
+let lastAutoCheckTs = 0;
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 if ('launchQueue' in window) {
-  window.launchQueue.setConsumer(() => { try { window.focus(); } catch (e) {} });
+  window.launchQueue.setConsumer(() => {
+    try { window.focus(); } catch (e) {}
+    if (!otaState.running) refreshOta(true);
+  });
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !otaState.running && (Date.now() - lastAutoCheckTs) > 15000) {
+    refreshOta(true);
+  }
+});
 
 window.addEventListener('beforeinstallprompt', (e) => {
   e.preventDefault();
@@ -1868,7 +1896,9 @@ function goBackFromDetail() {
 }
 
 async function init() {
-  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(), refreshOta(false)]);
+  // Always check GitHub & live host version fresh on cold start without blocking initial render
+  refreshOta(true);
+  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
   detailRoute = parseHash();
   if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
   else render();
@@ -1897,20 +1927,33 @@ async function refreshUpgradable() {
 }
 
 async function refreshOta(force=false) {
+  if (otaChecking) return;
+  otaChecking = true;
+  lastAutoCheckTs = Date.now();
+  if (currentView === 'updates' && !detailRoute) syncOtaPanel();
+
+  const minDelay = force ? new Promise(r => setTimeout(r, 400)) : Promise.resolve();
   try {
     const [infoRes, stRes] = await Promise.all([
       fetch('/api/ota/check' + (force ? '?force=1' : '')),
       fetch('/api/ota/status'),
+      minDelay,
     ]);
     otaInfo = await infoRes.json();
     otaState = await stRes.json();
+    otaLastChecked = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     if (otaInfo.installed) {
       hostVersion = otaInfo.installed;
       document.getElementById('host-ver').innerText = hostVersion;
     }
     updateUpdatesBadge();
+  } catch (e) {
+    otaInfo = otaInfo || { installed: hostVersion, latest: '', update_available: false, asset_size: 0, published_at: '', notes: '' };
+    otaInfo.error = 'Could not reach Store OTA endpoint.';
+  } finally {
+    otaChecking = false;
     if (currentView === 'updates' && !detailRoute) syncOtaPanel();
-  } catch (e) {}
+  }
 }
 
 function switchView(view, cat) {
@@ -2429,7 +2472,8 @@ function syncOtaPanel() {
   const labels = ['Check', 'Download', 'Validate', 'Install', 'Finalize'];
 
   let pillCls = '', pillTxt = 'CHECKING…';
-  if (st.running) { pillCls = 'run'; pillTxt = 'UPDATING'; }
+  if (otaChecking) { pillCls = 'avail'; pillTxt = 'CHECKING…'; }
+  else if (st.running) { pillCls = 'run'; pillTxt = 'UPDATING'; }
   else if (st.status === 'error') { pillCls = 'err'; pillTxt = 'FAILED'; }
   else if (st.reboot_required) { pillCls = 'ok'; pillTxt = 'REBOOT READY'; }
   else if (info.error) { pillCls = 'err'; pillTxt = 'OFFLINE'; }
@@ -2451,6 +2495,8 @@ function syncOtaPanel() {
     return `<div class="ota-step ${cls}"><div class="ota-dot">${mark}</div>${lbl}</div>`;
   }).join('');
 
+  const busy = st.running || otaChecking;
+
   el.innerHTML = `
     <div class="ota-head">
       <div>
@@ -2458,20 +2504,28 @@ function syncOtaPanel() {
         <div style="font-size:12px;color:#5F6368;margin-top:3px;">Updates Upstart services, host commands, and wrapper tools without touching Debian apps or files</div>
       </div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <button class="btn btn-flat" ${st.running ? 'disabled' : ''} onclick="refreshOta(true)">Check</button>
+        <button class="btn btn-flat" ${busy ? 'disabled' : ''} onclick="refreshOta(true)">${otaChecking ? '<span class="ota-spin"></span>Checking…' : 'Check'}</button>
         ${info.update_available
-          ? `<button class="btn btn-play" ${st.running ? 'disabled' : ''} onclick="runOta(false)">Update to ${esc(info.latest)}</button>`
-          : `<button class="btn btn-outline" ${st.running ? 'disabled' : ''} onclick="runOta(true)">Reinstall Host</button>`
+          ? `<button class="btn btn-play" ${busy ? 'disabled' : ''} onclick="runOta(false)">Update to ${esc(info.latest)}</button>`
+          : `<button class="btn btn-outline" ${busy ? 'disabled' : ''} onclick="runOta(true)">Reinstall Host</button>`
         }
         ${st.reboot_required ? `<button class="btn btn-play" onclick="rebootHost()">Reboot Now</button>` : ''}
       </div>
     </div>
 
+    ${otaChecking ? `
+      <div class="ota-checking-bar">
+        Getting latest release info from GitHub…
+        <div class="ota-indet-track"><div class="ota-indet-fill"></div></div>
+      </div>
+    ` : ''}
+
     <div class="ota-vers">
       <span>Installed: <b>${esc(info.installed || hostVersion)}</b></span>
-      <span>Latest on GitHub: <b>${esc(info.latest || '—')}</b></span>
+      <span>Latest on GitHub: <b>${esc(info.latest || (otaChecking ? 'Checking…' : '—'))}</b></span>
       ${sizeTxt ? `<span>Bundle: <b>${sizeTxt}</b></span>` : ''}
       ${pubDate ? `<span>Published: <b>${pubDate}</b></span>` : ''}
+      ${otaLastChecked && !otaChecking ? `<span class="ota-checked-ts">Checked at ${esc(otaLastChecked)}</span>` : ''}
     </div>
 
     ${info.error ? `<div style="font-size:12px;color:#C5221F;margin-bottom:8px;">GitHub check error: ${esc(info.error)}</div>` : ''}
@@ -2617,7 +2671,6 @@ def build_launch_stub(app):
   </div>
 <script>setTimeout(() => window.close(), 150);</script>
 </body></html>"""
-
 # ==============================================================================
 # HTTP REQUEST HANDLER
 # ==============================================================================
