@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""ChromiumOS Super Store & Native Shelf Bridge (Classic Play Store Front Edition)."""
+"""ChromiumOS Super Store & Native Shelf Bridge (Chromium Palette / Classic Play Layout)."""
 
 import base64
 import glob
 import hashlib
+import html as html_lib
 import http.server
 import json
 import math
 import os
+import re
 import shlex
 import shutil
 import struct
@@ -15,6 +17,7 @@ import subprocess
 import threading
 import time
 import urllib.parse
+import urllib.request
 import zlib
 
 os.environ["PATH"] = (
@@ -26,33 +29,40 @@ os.environ["HOME"] = "/home/chronos"
 os.environ["XDG_CONFIG_HOME"] = "/home/chronos/.config"
 
 CONFIG_DIR = "/home/chronos/.config/chromiumos-super"
-SHORTCUTS_FILE = os.path.join(CONFIG_DIR, "shortcuts.json")
-os.makedirs(CONFIG_DIR, exist_ok=True)
+ICON_CACHE_DIR = os.path.join(CONFIG_DIR, "icon_cache")
+os.makedirs(ICON_CACHE_DIR, exist_ok=True)
 
 STORE_NAME = "ChromiumOS Super Store"
-SHORTCUTS_PORT = 18000
+USER_AGENT = "ChromiumOS-Super-Store/0.2.5"
 
+# Curated catalog (flathub_id speeds up real icon & screenshot fetching for uninstalled apps)
 CURATED_APPS = [
-    {"name": "steam-installer", "bin": "steam", "title": "Steam", "cat": "Games", "color": "#1B2838", "badge": "ST", "desc": "PC gaming client with Proton compatibility for Windows games like MTG Arena."},
-    {"name": "vlc", "bin": "vlc", "title": "VLC Media Player", "cat": "Media", "color": "#EF6C00", "badge": "VL", "desc": "Plays local video, audio, DVDs, and network streams with minimal overhead."},
-    {"name": "gimp", "bin": "gimp", "title": "GIMP", "cat": "Graphics", "color": "#5D4037", "badge": "GI", "desc": "Full-featured image manipulation program for editing and retouching."},
-    {"name": "inkscape", "bin": "inkscape", "title": "Inkscape", "cat": "Graphics", "color": "#37474F", "badge": "IK", "desc": "Vector graphics editor for SVG icons, logos, and diagrams."},
-    {"name": "libreoffice", "bin": "libreoffice", "title": "LibreOffice", "cat": "Office", "color": "#43A047", "badge": "LO", "desc": "Complete open-source office suite with Writer, Calc, and Impress."},
-    {"name": "thunar", "bin": "thunar", "title": "Thunar File Manager", "cat": "Tools", "color": "#1E88E5", "badge": "TH", "desc": "Fast file manager with tabs, split view, and ChromeOS MyFiles access."},
-    {"name": "geany", "bin": "geany", "title": "Geany IDE", "cat": "Tools", "color": "#00897B", "badge": "GE", "desc": "Lightweight, snappy code editor and IDE for scripts, C, and Python."},
-    {"name": "audacity", "bin": "audacity", "title": "Audacity", "cat": "Media", "color": "#3949AB", "badge": "AU", "desc": "Multi-track audio editor, recorder, and sound mixing utility."},
-    {"name": "firefox-esr", "bin": "firefox-esr", "title": "Firefox ESR", "cat": "Internet", "color": "#E65100", "badge": "FF", "desc": "Desktop Mozilla Firefox browser running inside ChromiumOS Super."},
-    {"name": "krita", "bin": "krita", "title": "Krita", "cat": "Graphics", "color": "#7B1FA2", "badge": "KR", "desc": "Digital painting and illustration studio built for artists."},
-    {"name": "filezilla", "bin": "filezilla", "title": "FileZilla", "cat": "Internet", "color": "#C62828", "badge": "FZ", "desc": "Fast FTP, FTPS, and SFTP file transfer client."},
-    {"name": "obs-studio", "bin": "obs", "title": "OBS Studio", "cat": "Media", "color": "#263238", "badge": "OB", "desc": "Screen recording and live streaming studio."},
-    {"name": "retroarch", "bin": "retroarch", "title": "RetroArch", "cat": "Games", "color": "#455A64", "badge": "RA", "desc": "Unified frontend for classic retro console emulators and cores."},
-    {"name": "dosbox", "bin": "dosbox", "title": "DOSBox", "cat": "Games", "color": "#6D4C41", "badge": "DB", "desc": "x86 emulator for classic DOS games and legacy utilities."},
-    {"name": "mousepad", "bin": "mousepad", "title": "Mousepad", "cat": "Tools", "color": "#546E7A", "badge": "MP", "desc": "Clean, lightweight plain-text editor."},
-    {"name": "supertux", "bin": "supertux2", "title": "SuperTux", "cat": "Games", "color": "#0277BD", "badge": "TX", "desc": "Classic 2D jump-and-run platformer starring Tux."},
+    {"name": "steam-installer", "bin": "steam", "title": "Steam", "cat": "Games", "flathub_id": "com.valvesoftware.Steam", "color": "#1B2838", "desc": "PC gaming client with Proton compatibility for Windows games."},
+    {"name": "vlc", "bin": "vlc", "title": "VLC Media Player", "cat": "Media", "flathub_id": "org.videolan.VLC", "color": "#EF6C00", "desc": "Plays local video, audio, DVDs, and network streams with minimal overhead."},
+    {"name": "gimp", "bin": "gimp", "title": "GIMP", "cat": "Graphics", "flathub_id": "org.gimp.GIMP", "color": "#5D4037", "desc": "Full-featured GNU Image Manipulation Program for photo editing and retouching."},
+    {"name": "inkscape", "bin": "inkscape", "title": "Inkscape", "cat": "Graphics", "flathub_id": "org.inkscape.Inkscape", "color": "#37474F", "desc": "Vector graphics editor for SVG icons, logos, diagrams, and print layouts."},
+    {"name": "libreoffice", "bin": "libreoffice", "title": "LibreOffice", "cat": "Office", "flathub_id": "org.libreoffice.LibreOffice", "color": "#2E7D32", "desc": "Complete open-source office suite with Writer, Calc, and Impress."},
+    {"name": "thunar", "bin": "thunar", "title": "Thunar File Manager", "cat": "Tools", "flathub_id": "org.xfce.thunar", "color": "#1565C0", "desc": "Fast file manager with tabs, split view, and ChromeOS MyFiles access."},
+    {"name": "geany", "bin": "geany", "title": "Geany IDE", "cat": "Tools", "flathub_id": "org.geany.Geany", "color": "#00838F", "desc": "Lightweight, snappy code editor and IDE for scripts, C, and Python."},
+    {"name": "audacity", "bin": "audacity", "title": "Audacity", "cat": "Media", "flathub_id": "org.audacityteam.Audacity", "color": "#283593", "desc": "Multi-track audio editor, recorder, and sound mixing utility."},
+    {"name": "firefox-esr", "bin": "firefox-esr", "title": "Firefox ESR", "cat": "Internet", "flathub_id": "org.mozilla.firefox", "color": "#D84315", "desc": "Desktop Mozilla Firefox browser running natively inside ChromiumOS Super."},
+    {"name": "krita", "bin": "krita", "title": "Krita", "cat": "Graphics", "flathub_id": "org.kde.krita", "color": "#6A1B9A", "desc": "Digital painting, concept art, and illustration studio built for artists."},
+    {"name": "filezilla", "bin": "filezilla", "title": "FileZilla", "cat": "Internet", "flathub_id": "org.filezillaproject.Filezilla", "color": "#C62828", "desc": "Fast FTP, FTPS, and SFTP file transfer client with queue management."},
+    {"name": "obs-studio", "bin": "obs", "title": "OBS Studio", "cat": "Media", "flathub_id": "com.obsproject.Studio", "color": "#263238", "desc": "Screen recording and live streaming studio."},
+    {"name": "retroarch", "bin": "retroarch", "title": "RetroArch", "cat": "Games", "flathub_id": "org.libretro.RetroArch", "color": "#455A64", "desc": "Unified frontend for classic retro console emulators and game engines."},
+    {"name": "dosbox", "bin": "dosbox", "title": "DOSBox", "cat": "Games", "flathub_id": "", "color": "#5D4037", "desc": "x86 emulator for classic DOS games and legacy utilities."},
+    {"name": "mousepad", "bin": "mousepad", "title": "Mousepad", "cat": "Tools", "flathub_id": "org.xfce.mousepad", "color": "#455A64", "desc": "Clean, lightweight plain-text editor."},
+    {"name": "supertux", "bin": "supertux2", "title": "SuperTux", "cat": "Games", "flathub_id": "org.supertuxproject.SuperTux", "color": "#0277BD", "desc": "Classic 2D jump-and-run platformer inspired by retro arcade games."},
+    {"name": "blender", "bin": "blender", "title": "Blender", "cat": "Graphics", "flathub_id": "org.blender.Blender", "color": "#E65100", "desc": "Open-source 3D modeling, animation, sculpting, and video editing suite."},
+    {"name": "kdenlive", "bin": "kdenlive", "title": "Kdenlive", "cat": "Media", "flathub_id": "org.kde.kdenlive", "color": "#1976D2", "desc": "Non-linear multi-track video editor built for Linux desktops."},
+    {"name": "kicad", "bin": "kicad", "title": "KiCad", "cat": "Tools", "flathub_id": "org.kicad.KiCad", "color": "#1A237E", "desc": "Electronics design automation suite for schematics and PCB layouts."},
+    {"name": "thunderbird", "bin": "thunderbird", "title": "Thunderbird", "cat": "Internet", "flathub_id": "org.mozilla.Thunderbird", "color": "#0D47A1", "desc": "Full-featured desktop email, calendar, and RSS news client."},
 ]
+CURATED_BY_NAME = {c["name"]: c for c in CURATED_APPS}
+CURATED_BY_BIN = {c["bin"]: c for c in CURATED_APPS if c.get("bin")}
 
 # ==============================================================================
-# ICON GENERATION (SHOPPING BAG + CHROMIUM WHEEL + WHITE 'S')
+# STORE ICON (SHOPPING BAG + CHROMIUM WHEEL + WHITE 'S')
 # ==============================================================================
 STORE_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
   <defs>
@@ -116,10 +126,7 @@ def _render_store_icon_png_pure(size=192):
         if a <= 0:
             return
         if a >= 255 or buf[idx + 3] == 0:
-            buf[idx] = r
-            buf[idx + 1] = g
-            buf[idx + 2] = b
-            buf[idx + 3] = a
+            buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3] = r, g, b, a
             return
         fa = a / 255.0
         inv = 1.0 - fa
@@ -225,24 +232,39 @@ def get_store_icon_png():
     return _PNG_CACHE["store_png"]
 
 
+def _fallback_color(name):
+    palette = ["#1A73E8", "#185ABC", "#4285F4", "#00897B", "#3949AB", "#5E35B1", "#0277BD", "#546E7A"]
+    return palette[int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % len(palette)]
+
+
+def make_monogram_svg(name, color=None):
+    col = color or _fallback_color(name)
+    words = [w for w in re.split(r"[\s_\-]+", (name or "S").strip()) if w]
+    if len(words) >= 2:
+        label = (words[0][0] + words[1][0]).upper()
+    else:
+        label = ((words[0] if words else "S")[:2]).upper()
+    label = html_lib.escape(label)
+    return (
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">'
+        f'<rect x="12" y="12" width="168" height="168" rx="34" fill="{col}"/>'
+        f'<rect x="12" y="12" width="168" height="168" rx="34" fill="url(#g)" opacity="0.18"/>'
+        f'<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        f'<stop offset="0%" stop-color="#FFFFFF"/><stop offset="100%" stop-color="#000000"/></linearGradient></defs>'
+        f'<text x="96" y="118" text-anchor="middle" font-family="Roboto, Arial, Helvetica, sans-serif" '
+        f'font-weight="700" font-size="72" fill="#FFFFFF">{label}</text></svg>'
+    ).encode("utf-8")
+
+
 def render_fallback_app_png(name, size=192):
     key = f"fb:{name.lower()}"
     if key in _PNG_CACHE:
         return _PNG_CACHE[key]
-    palette = [
-        (104, 159, 56), (25, 118, 210), (0, 137, 123),
-        (245, 124, 0), (123, 31, 162), (194, 24, 91),
-    ]
-    r0, g0, b0 = palette[int(hashlib.md5(name.encode()).hexdigest()[:4], 16) % len(palette)]
-    letter = (name.strip()[:1] or "S").upper()
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">'
-        f'<rect x="12" y="12" width="168" height="168" rx="34" fill="rgb({r0},{g0},{b0})"/>'
-        f'<text x="96" y="126" text-anchor="middle" font-family="Roboto, Arial, sans-serif" '
-        f'font-weight="700" font-size="94" fill="#FFFFFF">{letter}</text></svg>'
-    ).encode("utf-8")
+    svg = make_monogram_svg(name)
     png = _rasterize_svg_via_tool(svg, size)
     if not png:
+        col = _fallback_color(name).lstrip("#")
+        r0, g0, b0 = int(col[0:2], 16), int(col[2:4], 16), int(col[4:6], 16)
         buf = bytearray(size * size * 4)
         half = size / 2.0
         lim = half - size * 0.06
@@ -254,13 +276,375 @@ def render_fallback_app_png(name, size=192):
                 d = math.hypot(bx, by) - rad
                 if d < 1.0:
                     idx = (y * size + x) * 4
-                    buf[idx] = r0
-                    buf[idx + 1] = g0
-                    buf[idx + 2] = b0
+                    buf[idx], buf[idx + 1], buf[idx + 2] = r0, g0, b0
                     buf[idx + 3] = int(max(0.0, min(1.0, 1.0 - d)) * 255)
         png = _encode_png_rgba(size, size, buf)
     _PNG_CACHE[key] = png
     return png
+
+
+# ==============================================================================
+# DEEP LOCAL + APPSTREAM + FLATHUB ICON & SCREENSHOT RESOLVER
+# ==============================================================================
+_ICON_INDEX_LOCK = threading.Lock()
+_ICON_INDEX = {"ts": 0.0, "map": {}}
+_REMOTE_LOCK = threading.Lock()
+_REMOTE_MISS = {}
+_SCREENSHOT_CACHE = {}
+
+_ICON_EXT_RANK = {".png": 3, ".svg": 2, ".ico": 1, ".xpm": 0}
+
+
+def _detect_image_mime(data):
+    if data.startswith(b"\x89PNG"):
+        return "image/png", ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", ".jpg"
+    if len(data) > 12 and data[0:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", ".webp"
+    if b"<svg" in data[:400].lower():
+        return "image/svg+xml", ".svg"
+    return None, None
+
+
+def _size_score(path):
+    p = path.lower()
+    if "symbolic" in p or "tray_mono" in p or "/panel/" in p or "/status/" in p:
+        return -100
+    if "scalable" in p:
+        return 190
+    m = re.search(r"/(\d+)x\d+(@2)?/", p)
+    if m:
+        sz = int(m.group(1))
+        return sz * (2 if m.group(2) else 1)
+    if "/pixmaps/" in p:
+        return 60
+    return 40
+
+
+def _index_local_icons(force=False):
+    now = time.monotonic()
+    with _ICON_INDEX_LOCK:
+        if not force and (now - _ICON_INDEX["ts"]) < 45.0 and _ICON_INDEX["map"]:
+            return _ICON_INDEX["map"]
+
+    roots = [
+        "/home/chronos/.local/share/icons",
+        "/usr/local/share/icons",
+        "/usr/share/icons/hicolor",
+        "/usr/share/icons/Papirus",
+        "/usr/share/icons/Adwaita",
+        "/usr/share/icons/breeze",
+        "/usr/share/icons/gnome",
+        "/usr/share/icons/Yaru",
+        "/var/lib/flatpak/exports/share/icons",
+        "/usr/share/swcatalog/icons",
+        "/var/lib/swcatalog/icons",
+        "/var/cache/swcatalog/icons",
+        "/usr/share/app-info/icons",
+        "/var/cache/app-info/icons",
+        "/usr/share/pixmaps",
+        "/home/chronos/.steam/debian-installation/deb-installer/steam-launcher/icons",
+        "/home/chronos/.local/share/Steam/public",
+    ]
+    best = {}  # key -> (score, ext_rank, full_path)
+
+    def add_candidate(key, path, ext):
+        k = key.lower().strip()
+        if not k:
+            return
+        sc = _size_score(path)
+        if sc < 0:
+            return
+        er = _ICON_EXT_RANK.get(ext, 0)
+        prev = best.get(k)
+        if not prev or (sc, er) > (prev[0], prev[1]):
+            best[k] = (sc, er, path)
+
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dl = dirpath.lower()
+            # Keep crawl fast: skip non-app icon categories inside themes
+            if "/icons/" in dl and not any(tag in dl for tag in ("swcatalog", "app-info", "steam-launcher")):
+                dirnames[:] = [d for d in dirnames if d.lower() not in ("actions", "animations", "devices", "emblems", "emotes", "mimetypes", "places", "status", "panel", "symbolic", "cursors", "stock")]
+            for fn in filenames:
+                stem, ext = os.path.splitext(fn)
+                ext = ext.lower()
+                if ext not in _ICON_EXT_RANK:
+                    continue
+                if "tray_mono" in stem.lower() or stem.lower().endswith("-symbolic"):
+                    continue
+                full = os.path.join(dirpath, fn)
+                add_candidate(stem, full, ext)
+                # Also index reverse-DNS AppStream/Flatpak tail (e.g. org.videolan.VLC -> vlc)
+                if stem.count(".") >= 2:
+                    add_candidate(stem.rsplit(".", 1)[-1], full, ext)
+
+    idx_map = {k: v[2] for k, v in best.items()}
+    with _ICON_INDEX_LOCK:
+        _ICON_INDEX["ts"] = now
+        _ICON_INDEX["map"] = idx_map
+    return idx_map
+
+
+def find_icon_path(icon_name):
+    if not icon_name:
+        return None
+    if icon_name.startswith("/"):
+        return icon_name if os.path.isfile(icon_name) else None
+    idx = _index_local_icons()
+    low = icon_name.lower().strip()
+    stem = os.path.splitext(low)[0]
+    for k in (low, stem, low.rsplit(".", 1)[-1] if low.count(".") >= 2 else ""):
+        if k and k in idx:
+            return idx[k]
+    return None
+
+
+def _http_get(url, timeout=3.5):
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _http_post_json(url, payload, timeout=3.5):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": USER_AGENT},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _safe_cache_key(name):
+    return re.sub(r"[^a-zA-Z0-9._\-]", "_", name.lower())[:80]
+
+
+def _read_disk_icon_cache(key):
+    base = _safe_cache_key(key)
+    for ext, mime in ((".png", "image/png"), (".svg", "image/svg+xml"), (".webp", "image/webp"), (".jpg", "image/jpeg")):
+        p = os.path.join(ICON_CACHE_DIR, base + ext)
+        if os.path.isfile(p) and os.path.getsize(p) > 32:
+            try:
+                return open(p, "rb").read(), mime
+            except Exception:
+                pass
+    return None, None
+
+
+def _write_disk_icon_cache(key, data, ext):
+    base = _safe_cache_key(key)
+    try:
+        with open(os.path.join(ICON_CACHE_DIR, base + ext), "wb") as f:
+            f.write(data)
+    except Exception:
+        pass
+
+
+def _download_icon_url(url):
+    if not url or not url.startswith("http"):
+        return None, None, None
+    candidates = [url]
+    # Work around Flathub CDN 128x128@2 occasional 404s
+    if "/128x128@2/" in url:
+        candidates.append(url.replace("/128x128@2/", "/128x128/"))
+        candidates.append(url.replace("/128x128@2/", "/64x64/"))
+    for u in candidates:
+        try:
+            raw = _http_get(u, timeout=3.5)
+            mime, ext = _detect_image_mime(raw)
+            if mime and len(raw) > 64:
+                return raw, mime, ext
+        except Exception:
+            continue
+    return None, None, None
+
+
+def _fetch_flathub_appstream(flathub_id):
+    if not flathub_id:
+        return None
+    try:
+        raw = _http_get(f"https://flathub.org/api/v2/appstream/{urllib.parse.quote(flathub_id)}", timeout=3.5)
+        return json.loads(raw.decode("utf-8", errors="ignore"))
+    except Exception:
+        return None
+
+
+def _flathub_search_best(query):
+    try:
+        data = _http_post_json("https://flathub.org/api/v2/search", {"query": query, "filters": []}, timeout=3.5)
+        hits = data.get("hits") if isinstance(data, dict) else []
+        if not hits:
+            return None
+        q = query.lower().strip()
+        q_clean = re.sub(r"(\-installer|\-esr|\-bin|\-gtk|\-qt|\-desktop|\-client)$", "", q)
+        for h in hits[:8]:
+            name = str(h.get("name", "")).lower()
+            aid = str(h.get("app_id", "")).lower()
+            tail = aid.rsplit(".", 1)[-1] if "." in aid else aid
+            if q_clean and (tail == q_clean or name == q_clean or q == name):
+                return h
+        # Loose match on first hit only if it clearly matches query token
+        h0 = hits[0]
+        if q_clean and (q_clean in str(h0.get("name", "")).lower() or q_clean in str(h0.get("app_id", "")).lower()):
+            return h0
+    except Exception:
+        pass
+    return None
+
+
+def fetch_remote_icon(cache_key, query_name, flathub_id=""):
+    raw, mime = _read_disk_icon_cache(cache_key)
+    if raw:
+        return raw, mime
+
+    now = time.monotonic()
+    with _REMOTE_LOCK:
+        miss_ts = _REMOTE_MISS.get(cache_key, 0.0)
+        if now - miss_ts < 900.0:
+            return None, None
+
+    icon_url = None
+    if flathub_id:
+        meta = _fetch_flathub_appstream(flathub_id)
+        if isinstance(meta, dict):
+            icon_url = meta.get("icon")
+
+    if not icon_url:
+        hit = _flathub_search_best(query_name)
+        if isinstance(hit, dict):
+            icon_url = hit.get("icon")
+            if not icon_url and hit.get("app_id"):
+                meta = _fetch_flathub_appstream(hit["app_id"])
+                if isinstance(meta, dict):
+                    icon_url = meta.get("icon")
+
+    if icon_url:
+        raw, mime, ext = _download_icon_url(icon_url)
+        if raw and ext:
+            _write_disk_icon_cache(cache_key, raw, ext)
+            return raw, mime
+
+    with _REMOTE_LOCK:
+        _REMOTE_MISS[cache_key] = now
+    return None, None
+
+
+def get_app_icon_bytes(app, force_png=False):
+    if app:
+        # 1. Local disk / theme / AppStream cache
+        candidates = [app.get("icon_name", ""), app.get("id", ""), os.path.basename(app.get("binary", ""))]
+        for cname in candidates:
+            path = find_icon_path(cname)
+            if path:
+                try:
+                    raw = open(path, "rb").read()
+                    mime, _ = _detect_image_mime(raw)
+                    if path.endswith(".xpm"):
+                        continue
+                    if mime == "image/svg+xml" and force_png:
+                        png = _rasterize_svg_via_tool(raw, 192)
+                        if png:
+                            return png, "image/png"
+                    elif mime:
+                        return raw, mime
+                except Exception:
+                    pass
+
+        # 2. Remote Flathub fallback (fixes missing Steam/third-party local icons)
+        bin_name = os.path.basename(app.get("binary", "")).lower()
+        cur = CURATED_BY_BIN.get(bin_name) or CURATED_BY_NAME.get(app["id"].lower())
+        fh_id = cur.get("flathub_id", "") if cur else ""
+        raw, mime = fetch_remote_icon(f"app_{app['id']}", app["name"], fh_id)
+        if raw and mime:
+            if mime == "image/svg+xml" and force_png:
+                png = _rasterize_svg_via_tool(raw, 192)
+                if png:
+                    return png, "image/png"
+            return raw, mime
+
+    name = app["name"] if app else "App"
+    if force_png:
+        return render_fallback_app_png(name, 192), "image/png"
+    return make_monogram_svg(name), "image/svg+xml"
+
+
+def get_pkg_icon_bytes(pkg_name):
+    pkg = pkg_name.strip().lower()
+    cur = CURATED_BY_NAME.get(pkg)
+    title = cur["title"] if cur else pkg
+    fh_id = cur.get("flathub_id", "") if cur else ""
+    base_name = re.sub(r"(\-installer|\-esr|\-bin|\-gtk|\-qt)$", "", pkg)
+
+    # 1. Check installed app match or local icon/AppStream cache first
+    for cname in (pkg, base_name, cur.get("bin", "") if cur else ""):
+        path = find_icon_path(cname)
+        if path and not path.endswith(".xpm"):
+            try:
+                raw = open(path, "rb").read()
+                mime, _ = _detect_image_mime(raw)
+                if mime:
+                    return raw, mime
+            except Exception:
+                pass
+
+    # 2. Fetch real icon from Flathub API & cache locally
+    raw, mime = fetch_remote_icon(f"pkg_{pkg}", title if cur else base_name, fh_id)
+    if raw and mime:
+        return raw, mime
+
+    # 3. Clean crisp SVG monogram fallback
+    return make_monogram_svg(title, cur.get("color") if cur else None), "image/svg+xml"
+
+
+def get_pkg_screenshots(pkg_name):
+    pkg = pkg_name.strip().lower()
+    now = time.monotonic()
+    with _REMOTE_LOCK:
+        cached = _SCREENSHOT_CACHE.get(pkg)
+        if cached and (now - cached[0]) < 1800.0:
+            return cached[1]
+
+    shots = []
+    # 1. screenshots.debian.net API
+    try:
+        raw = _http_get(f"https://screenshots.debian.net/json/package/{urllib.parse.quote(pkg)}", timeout=3.5)
+        data = json.loads(raw.decode("utf-8", errors="ignore"))
+        for s in (data.get("screenshots") or [])[:6]:
+            large = s.get("large_image_url") or ""
+            small = s.get("small_image_url") or large
+            if large:
+                shots.append({"thumb": small, "large": large})
+    except Exception:
+        pass
+
+    # 2. Fallback to Flathub appstream screenshots if Debian has none
+    if not shots:
+        cur = CURATED_BY_NAME.get(pkg)
+        fh_id = cur.get("flathub_id", "") if cur else ""
+        meta = _fetch_flathub_appstream(fh_id) if fh_id else None
+        if not meta:
+            hit = _flathub_search_best(cur["title"] if cur else pkg)
+            if hit and hit.get("app_id"):
+                meta = _fetch_flathub_appstream(hit["app_id"])
+        if isinstance(meta, dict):
+            for s in (meta.get("screenshots") or [])[:6]:
+                sizes = s.get("sizes") or []
+                if not sizes:
+                    continue
+                sizes_sorted = sorted(sizes, key=lambda x: int(x.get("width", 0)))
+                thumb = sizes_sorted[0].get("src") or ""
+                large = sizes_sorted[-1].get("src") or thumb
+                if large:
+                    shots.append({"thumb": thumb, "large": large})
+
+    with _REMOTE_LOCK:
+        _SCREENSHOT_CACHE[pkg] = (now, shots)
+    return shots
 
 
 # ==============================================================================
@@ -295,8 +679,7 @@ def _apt_cache_stale():
         entries = [os.path.join(lists_dir, f) for f in os.listdir(lists_dir) if f != "lock" and not os.path.isdir(os.path.join(lists_dir, f))]
         if not entries:
             return True
-        newest = max(os.path.getmtime(f) for f in entries)
-        return (time.time() - newest) > 3600
+        return (time.time() - max(os.path.getmtime(f) for f in entries)) > 3600
     except Exception:
         return True
 
@@ -386,7 +769,7 @@ def queue_apt_task(task_name, pkg, steps, update_if_stale=False):
 
 
 # ==============================================================================
-# DESKTOP APP REGISTRY, ICON RESOLVER & DEBOUNCED LAUNCHER
+# DESKTOP APP REGISTRY, PACKAGE METADATA & DEBOUNCED LAUNCHER
 # ==============================================================================
 _APP_CACHE = {"ts": 0.0, "apps": [], "by_id": {}}
 _LAUNCH_LOCK = threading.Lock()
@@ -419,8 +802,6 @@ def _classify_category(cats_raw):
         return "Graphics"
     if any(k in c for k in ("office", "spreadsheet", "wordprocessor", "publishing")):
         return "Office"
-    if any(k in c for k in ("development", "ide", "programming")):
-        return "Tools"
     return "Tools"
 
 
@@ -528,59 +909,6 @@ def get_app_by_id(app_id):
     return _APP_CACHE["by_id"].get(app_id)
 
 
-def find_icon_path(icon_name):
-    if not icon_name:
-        return None
-    if icon_name.startswith("/"):
-        return icon_name if os.path.isfile(icon_name) else None
-
-    search_dirs = [
-        "/usr/share/icons/hicolor/256x256/apps",
-        "/usr/share/icons/hicolor/128x128/apps",
-        "/usr/share/icons/hicolor/96x96/apps",
-        "/usr/share/icons/hicolor/64x64/apps",
-        "/usr/share/icons/hicolor/48x48/apps",
-        "/usr/share/icons/hicolor/scalable/apps",
-        "/usr/share/icons/Papirus/64x64/apps",
-        "/usr/share/icons/Papirus/48x48/apps",
-        "/usr/share/icons/Adwaita/48x48/apps",
-        "/usr/share/icons/Adwaita/scalable/apps",
-        "/usr/share/pixmaps",
-        "/var/lib/flatpak/exports/share/icons/hicolor/128x128/apps",
-        "/var/lib/flatpak/exports/share/icons/hicolor/scalable/apps",
-        "/home/chronos/.local/share/icons/hicolor/128x128/apps",
-    ]
-    for d in search_dirs:
-        if not os.path.isdir(d):
-            continue
-        for ext in (".png", ".svg", ""):
-            p = os.path.join(d, icon_name + ext)
-            if os.path.isfile(p):
-                return p
-    return None
-
-
-def get_app_icon_bytes(app, force_png=False):
-    path = find_icon_path(app["icon_name"]) if app else None
-    if path:
-        try:
-            with open(path, "rb") as f:
-                raw = f.read()
-            if path.endswith(".png") or raw.startswith(b"\x89PNG"):
-                return raw, "image/png"
-            if path.endswith(".svg") or b"<svg" in raw[:300].lower():
-                if force_png:
-                    png = _rasterize_svg_via_tool(raw, 192)
-                    if png:
-                        return png, "image/png"
-                else:
-                    return raw, "image/svg+xml"
-        except Exception:
-            pass
-    name = app["name"] if app else "App"
-    return render_fallback_app_png(name, 192), "image/png"
-
-
 def resolve_debian_package(app):
     candidates = []
     if app.get("desktop_file"):
@@ -598,6 +926,96 @@ def resolve_debian_package(app):
         except Exception:
             pass
     return os.path.basename(binary) or app["id"]
+
+
+def _fmt_bytes(n):
+    try:
+        val = float(n)
+    except Exception:
+        return "—"
+    if val >= 1024 ** 3:
+        return f"{val / (1024 ** 3):.1f} GB"
+    if val >= 1024 ** 2:
+        return f"{val / (1024 ** 2):.1f} MB"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KB"
+    return f"{int(val)} B"
+
+
+def _parse_deb_stanza(text):
+    fields = {}
+    desc_lines = []
+    in_desc = False
+    for raw in text.splitlines():
+        if not raw.strip() and fields:
+            break
+        if in_desc:
+            if raw.startswith(" ") or raw.startswith("\t"):
+                ln = raw.strip()
+                desc_lines.append("" if ln == "." else ln)
+                continue
+            else:
+                in_desc = False
+        if ":" in raw:
+            k, v = raw.split(":", 1)
+            k = k.strip()
+            v = v.strip()
+            if k in ("Description", "Description-en"):
+                fields["summary"] = v
+                in_desc = True
+            else:
+                fields[k] = v
+    fields["description"] = "\n".join(desc_lines).strip()
+    return fields
+
+
+def get_package_details(pkg_name="", app_id=""):
+    app = get_app_by_id(app_id) if app_id else None
+    resolved_pkg = pkg_name.strip()
+    if app and not resolved_pkg:
+        resolved_pkg = resolve_debian_package(app)
+
+    meta = {}
+    if resolved_pkg:
+        for cmd in (["apt-cache", "show", "--", resolved_pkg], ["dpkg-query", "-s", "--", resolved_pkg]):
+            try:
+                res = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+                if res.returncode == 0 and res.stdout.strip():
+                    meta = _parse_deb_stanza(res.stdout)
+                    if meta.get("Package") or meta.get("Version"):
+                        break
+            except Exception:
+                pass
+
+    cur = CURATED_BY_NAME.get(resolved_pkg.lower()) if resolved_pkg else None
+    dl_bytes = meta.get("Size")
+    inst_kib = meta.get("Installed-Size")
+    size_label = _fmt_bytes(int(dl_bytes)) if (dl_bytes and dl_bytes.isdigit()) else (_fmt_bytes(int(inst_kib) * 1024) if (inst_kib and inst_kib.isdigit()) else "—")
+    installed_size_label = _fmt_bytes(int(inst_kib) * 1024) if (inst_kib and inst_kib.isdigit()) else "—"
+
+    maintainer = meta.get("Maintainer", "")
+    publisher = re.sub(r"<[^>]+>", "", maintainer).strip() or ("Debian Repository" if resolved_pkg else "Local App")
+
+    return {
+        "package": meta.get("Package", resolved_pkg),
+        "title": app["name"] if app else (cur["title"] if cur else resolved_pkg),
+        "version": meta.get("Version", "—"),
+        "arch": meta.get("Architecture", "—"),
+        "section": meta.get("Section", app["category"] if app else (cur["cat"] if cur else "Apps")),
+        "category": app["category"] if app else (cur["cat"] if cur else meta.get("Section", "Tools").capitalize()),
+        "publisher": publisher,
+        "download_size": size_label,
+        "installed_size": installed_size_label,
+        "homepage": meta.get("Homepage", ""),
+        "summary": (app["comment"] if app and app.get("comment") else "") or meta.get("summary") or (cur["desc"] if cur else "Debian software package."),
+        "description": meta.get("description") or (cur["desc"] if cur else ""),
+        "depends": meta.get("Depends", ""),
+        "installed": app is not None,
+        "app_id": app["id"] if app else None,
+        "port": app["port"] if app else None,
+        "exec_cmd": ("super " + " ".join(app["exec_tokens"])) if app else "",
+        "icon_url": f"/api/icon/{urllib.parse.quote(app['id'])}" if app else f"/api/pkg-icon/{urllib.parse.quote(resolved_pkg)}",
+    }
 
 
 def launch_application(app):
@@ -643,24 +1061,8 @@ def launch_application(app):
         return False
 
 
-def load_shortcuts():
-    try:
-        with open(SHORTCUTS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            if isinstance(data, list):
-                return data
-    except Exception:
-        pass
-    return []
-
-
-def save_shortcuts(items):
-    with open(SHORTCUTS_FILE, "w", encoding="utf-8") as f:
-        json.dump(items, f, indent=2)
-
-
 # ==============================================================================
-# HTML TEMPLATES (CLASSIC PRE-ANDROID 7 GOOGLE PLAY STORE FRONT)
+# HTML TEMPLATES (CLASSIC PLAY LAYOUT IN CHROMIUM WEBSITE BLUE PALETTE)
 # ==============================================================================
 SW_JS = """
 self.addEventListener('install', (e) => self.skipWaiting());
@@ -678,19 +1080,22 @@ STORE_HTML = r"""<!DOCTYPE html>
 <title>ChromiumOS Super Store</title>
 <link rel="icon" type="image/png" href="/store-icon.png">
 <link rel="manifest" href="/manifest.json">
-<meta name="theme-color" content="#689F38">
+<meta name="theme-color" content="#1A73E8">
 <style>
   :root {
-    --play-green: #689F38;
-    --play-green-dark: #558B2F;
-    --play-teal: #00897B;
-    --play-blue: #1976D2;
-    --play-red: #D32F2F;
-    --canvas: #EEEEEE;
+    --chr-primary: #1A73E8;
+    --chr-primary-dark: #1557B0;
+    --chr-accent: #4285F4;
+    --chr-accent-dark: #3367D6;
+    --chr-tint: #E8F0FE;
+    --chr-tint-text: #1967D2;
+    --chr-red: #D93025;
+    --canvas: #F1F3F4;
+    --rail: #F8F9FA;
     --card: #FFFFFF;
-    --text: #212121;
-    --muted: #757575;
-    --divider: #E0E0E0;
+    --text: #202124;
+    --muted: #5F6368;
+    --divider: #DADCE0;
   }
   * { box-sizing: border-box; }
   body {
@@ -704,16 +1109,16 @@ STORE_HTML = r"""<!DOCTYPE html>
     overflow: hidden;
   }
 
-  /* Classic Play Green Header */
+  /* Classic Elevated Play Bar in Chromium Blue */
   .topbar {
-    background: var(--play-green);
+    background: var(--chr-primary);
     color: #fff;
     height: 60px;
     padding: 0 20px;
     display: flex;
     align-items: center;
     gap: 18px;
-    box-shadow: 0 2px 4px rgba(0,0,0,0.22);
+    box-shadow: 0 2px 4px rgba(26,115,232,0.28), 0 1px 2px rgba(0,0,0,0.18);
     z-index: 20;
     flex-shrink: 0;
   }
@@ -731,11 +1136,11 @@ STORE_HTML = r"""<!DOCTYPE html>
 
   .search-wrap {
     flex: 1;
-    max-width: 620px;
+    max-width: 640px;
     display: flex;
     background: #fff;
     border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.2);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.18);
     overflow: hidden;
   }
   .search-wrap input {
@@ -747,22 +1152,22 @@ STORE_HTML = r"""<!DOCTYPE html>
     color: var(--text);
   }
   .search-btn {
-    background: #4285F4;
+    background: var(--chr-primary-dark);
     color: #fff;
     border: none;
     padding: 0 18px;
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.4px;
   }
-  .search-btn:hover { background: #3367D6; }
+  .search-btn:hover { background: #174EA6; }
 
   .top-actions { margin-left: auto; display: flex; gap: 8px; }
   .top-btn {
     background: rgba(255,255,255,0.16);
     color: #fff;
-    border: 1px solid rgba(255,255,255,0.28);
+    border: 1px solid rgba(255,255,255,0.34);
     border-radius: 2px;
     padding: 7px 12px;
     font-size: 12px;
@@ -772,11 +1177,11 @@ STORE_HTML = r"""<!DOCTYPE html>
   }
   .top-btn:hover { background: rgba(255,255,255,0.26); }
 
-  /* Left Navigation Rail */
+  /* Main Layout Shell */
   .shell { display: flex; flex: 1; overflow: hidden; }
   .rail {
     width: 224px;
-    background: #FAFAFA;
+    background: var(--rail);
     border-right: 1px solid var(--divider);
     display: flex;
     flex-direction: column;
@@ -791,24 +1196,22 @@ STORE_HTML = r"""<!DOCTYPE html>
     padding: 13px 20px;
     font-size: 14px;
     font-weight: 500;
-    color: #424242;
+    color: #3C4043;
     cursor: pointer;
     border-left: 4px solid transparent;
     transition: background 0.12s;
   }
-  .rail-item:hover { background: #EEEEEE; }
+  .rail-item:hover { background: #ECEFF1; }
   .rail-item.active {
-    background: #FFFFFF;
-    color: var(--play-green-dark);
-    border-left-color: var(--play-green);
+    background: var(--chr-tint);
+    color: var(--chr-tint-text);
+    border-left-color: var(--chr-primary);
     font-weight: 600;
   }
-  .rail-item.active.blue { color: var(--play-blue); border-left-color: var(--play-blue); }
-  .rail-item.active.teal { color: var(--play-teal); border-left-color: var(--play-teal); }
   .rail-sep { height: 1px; background: var(--divider); margin: 10px 16px; }
   .rail-badge {
     margin-left: auto;
-    background: var(--play-green);
+    background: var(--chr-primary);
     color: #fff;
     border-radius: 10px;
     padding: 1px 7px;
@@ -823,7 +1226,7 @@ STORE_HTML = r"""<!DOCTYPE html>
     border-top: 1px solid var(--divider);
   }
 
-  /* Sub-Header Category Strip */
+  /* Subbar with Categories & View Toggle */
   .main-col { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
   .subbar {
     background: #FFFFFF;
@@ -831,56 +1234,80 @@ STORE_HTML = r"""<!DOCTYPE html>
     padding: 0 28px;
     display: flex;
     align-items: center;
-    gap: 4px;
-    min-height: 44px;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 46px;
     flex-shrink: 0;
-    overflow-x: auto;
   }
+  .cat-strip { display: flex; align-items: center; gap: 4px; overflow-x: auto; }
   .cat-tab {
-    padding: 12px 14px;
-    font-size: 13px;
-    font-weight: 500;
+    padding: 13px 14px;
+    font-size: 12px;
+    font-weight: 600;
     text-transform: uppercase;
+    letter-spacing: 0.3px;
     color: var(--muted);
     cursor: pointer;
     border-bottom: 3px solid transparent;
     white-space: nowrap;
   }
   .cat-tab:hover { color: var(--text); }
-  .cat-tab.active { color: var(--play-green-dark); border-bottom-color: var(--play-green); }
+  .cat-tab.active { color: var(--chr-primary); border-bottom-color: var(--chr-primary); }
+
+  .layout-toggle {
+    display: flex;
+    border: 1px solid var(--divider);
+    border-radius: 2px;
+    overflow: hidden;
+    flex-shrink: 0;
+  }
+  .layout-btn {
+    background: #fff;
+    border: none;
+    padding: 6px 10px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    color: var(--muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .layout-btn + .layout-btn { border-left: 1px solid var(--divider); }
+  .layout-btn.active { background: var(--chr-tint); color: var(--chr-tint-text); }
 
   .content { flex: 1; overflow-y: auto; padding: 20px 28px 90px 28px; }
+  .content.detail-mode { padding: 0 0 90px 0; background: #fff; }
 
-  /* Classic Store Front Hero Banner */
+  /* Store Front Hero Banner */
   .hero {
     display: flex;
     align-items: stretch;
     background: #fff;
     border-radius: 2px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.2);
+    box-shadow: 0 1px 3px rgba(0,0,0,0.16);
     overflow: hidden;
-    margin-bottom: 14px;
-    min-height: 170px;
+    margin-bottom: 12px;
+    min-height: 172px;
   }
   .hero-art {
-    width: 300px;
+    width: 280px;
     flex-shrink: 0;
     display: flex;
     align-items: center;
     justify-content: center;
-    color: #fff;
-    font-size: 46px;
-    font-weight: 700;
-    letter-spacing: 1px;
     position: relative;
+    padding: 24px;
+    cursor: pointer;
   }
   .hero-art::after {
     content: "";
     position: absolute;
     inset: 0;
-    background: linear-gradient(135deg, rgba(255,255,255,0.14), rgba(0,0,0,0.18));
+    background: linear-gradient(135deg, rgba(255,255,255,0.18), rgba(0,0,0,0.22));
   }
-  .hero-art span { position: relative; z-index: 1; text-shadow: 0 2px 6px rgba(0,0,0,0.3); }
+  .hero-art img { width: 96px; height: 96px; object-fit: contain; position: relative; z-index: 1; filter: drop-shadow(0 4px 10px rgba(0,0,0,0.28)); }
   .hero-body {
     flex: 1;
     padding: 24px 28px;
@@ -888,24 +1315,24 @@ STORE_HTML = r"""<!DOCTYPE html>
     flex-direction: column;
     justify-content: center;
   }
-  .hero-kicker { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--play-green); letter-spacing: 0.6px; margin-bottom: 6px; }
-  .hero-title { font-size: 26px; font-weight: 400; margin: 0 0 8px 0; color: #212121; }
-  .hero-desc { font-size: 14px; color: #616161; margin: 0 0 16px 0; max-width: 560px; line-height: 1.45; }
-  .hero-dots { display: flex; gap: 8px; margin-bottom: 22px; align-items: center; }
+  .hero-kicker { font-size: 11px; font-weight: 700; text-transform: uppercase; color: var(--chr-primary); letter-spacing: 0.6px; margin-bottom: 6px; }
+  .hero-title { font-size: 26px; font-weight: 400; margin: 0 0 8px 0; color: var(--text); cursor: pointer; }
+  .hero-desc { font-size: 14px; color: var(--muted); margin: 0 0 16px 0; max-width: 580px; line-height: 1.45; }
+  .hero-dots { display: flex; gap: 8px; margin-bottom: 22px; flex-wrap: wrap; }
   .hero-dot {
     background: #fff;
-    border: 1px solid #BDBDBD;
+    border: 1px solid var(--divider);
     border-radius: 2px;
     padding: 4px 10px;
     font-size: 11px;
-    font-weight: 500;
-    color: #616161;
+    font-weight: 600;
+    color: var(--muted);
     cursor: pointer;
     text-transform: uppercase;
   }
-  .hero-dot.active { background: var(--play-green); color: #fff; border-color: var(--play-green); }
+  .hero-dot.active { background: var(--chr-primary); color: #fff; border-color: var(--chr-primary); }
 
-  /* Classic Section Shelf Headers */
+  /* Shelves */
   .shelf { margin-bottom: 26px; }
   .section-head {
     display: flex;
@@ -914,10 +1341,10 @@ STORE_HTML = r"""<!DOCTYPE html>
     margin: 0 0 12px 0;
     gap: 12px;
   }
-  .section-title { font-size: 20px; font-weight: 400; color: #333; margin: 0; }
+  .section-title { font-size: 20px; font-weight: 400; color: var(--text); margin: 0; }
   .section-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
   .more-btn {
-    background: var(--play-green);
+    background: var(--chr-primary);
     color: #fff;
     border: none;
     border-radius: 2px;
@@ -929,53 +1356,33 @@ STORE_HTML = r"""<!DOCTYPE html>
     cursor: pointer;
     box-shadow: 0 1px 2px rgba(0,0,0,0.16);
   }
-  .more-btn:hover { background: var(--play-green-dark); }
+  .more-btn:hover { background: var(--chr-primary-dark); }
 
-  /* Store Front & Installed Cards */
+  /* Tile Grid Mode */
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(178px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(174px, 1fr));
     gap: 12px;
-  }
-  .grid.store-row {
-    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
-  }
-  .grid.wide {
-    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
   }
   .card {
     background: var(--card);
     border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.16);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
     padding: 13px;
     display: flex;
     flex-direction: column;
     transition: box-shadow 0.15s;
-    position: relative;
   }
-  .card:hover { box-shadow: 0 3px 8px rgba(0,0,0,0.22); }
+  .card:hover { box-shadow: 0 3px 8px rgba(0,0,0,0.2); }
   .card-click { cursor: pointer; display: flex; flex-direction: column; flex: 1; }
   .card-icon-wrap {
     display: flex;
     justify-content: center;
     align-items: center;
-    height: 76px;
+    height: 78px;
     margin-bottom: 10px;
   }
   .card-icon { width: 64px; height: 64px; object-fit: contain; }
-  .badge-tile {
-    width: 66px;
-    height: 66px;
-    border-radius: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    color: #fff;
-    font-size: 24px;
-    font-weight: 700;
-    letter-spacing: 0.5px;
-    box-shadow: inset 0 -3px 0 rgba(0,0,0,0.16);
-  }
   .card-title {
     font-size: 14px;
     font-weight: 500;
@@ -987,68 +1394,68 @@ STORE_HTML = r"""<!DOCTYPE html>
   .card-meta {
     font-size: 12px;
     color: var(--muted);
-    margin: 2px 0 8px 0;
+    margin: 2px 0 10px 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .card-desc {
-    font-size: 12px;
-    color: #616161;
-    line-height: 1.4;
-    margin-bottom: 10px;
-    flex: 1;
-  }
   .card-actions { display: flex; gap: 6px; margin-top: auto; }
 
+  /* Single-Column List Row Mode (Classic Play Store Rows) */
+  .list-stack {
+    display: flex;
+    flex-direction: column;
+    background: #fff;
+    border-radius: 2px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
+    overflow: hidden;
+  }
+  .list-row {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 18px;
+    border-bottom: 1px solid #ECEFF1;
+    transition: background 0.12s;
+  }
+  .list-row:last-child { border-bottom: none; }
+  .list-row:hover { background: #F8F9FA; }
+  .row-click { display: flex; align-items: center; gap: 16px; flex: 1; min-width: 0; cursor: pointer; }
+  .row-icon { width: 48px; height: 48px; object-fit: contain; flex-shrink: 0; }
+  .row-info { flex: 1; min-width: 0; }
+  .row-title { font-size: 15px; font-weight: 500; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-meta { font-size: 12px; color: var(--chr-primary); font-weight: 500; margin: 1px 0; }
+  .row-desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+  /* Buttons */
   .btn {
     border: none;
     border-radius: 2px;
-    padding: 7px 12px;
+    padding: 7px 14px;
     font-size: 12px;
     font-weight: 600;
     text-transform: uppercase;
-    letter-spacing: 0.3px;
+    letter-spacing: 0.35px;
     cursor: pointer;
     transition: background 0.12s;
   }
-  .btn-play { background: var(--play-green); color: #fff; flex: 1; }
-  .btn-play:hover { background: var(--play-green-dark); }
-  .btn-blue { background: var(--play-blue); color: #fff; }
-  .btn-blue:hover { background: #1565C0; }
-  .btn-flat { background: #F5F5F5; color: #424242; border: 1px solid #DCDCDC; }
-  .btn-flat:hover { background: #EAEAEA; }
-  .btn-danger { background: #fff; color: var(--play-red); border: 1px solid #EF9A9A; }
-  .btn-danger:hover { background: #FFEBEE; }
+  .btn-play { background: var(--chr-primary); color: #fff; }
+  .btn-play:hover { background: var(--chr-primary-dark); }
+  .btn-flex { flex: 1; }
+  .btn-outline { background: #fff; color: var(--chr-primary); border: 1px solid var(--chr-primary); }
+  .btn-outline:hover { background: var(--chr-tint); }
+  .btn-flat { background: #F8F9FA; color: #3C4043; border: 1px solid var(--divider); }
+  .btn-flat:hover { background: #ECEFF1; }
+  .btn-danger { background: #fff; color: var(--chr-red); border: 1px solid #F28B82; }
+  .btn-danger:hover { background: #FCE8E6; }
 
-  .star-btn {
-    position: absolute;
-    top: 7px;
-    right: 7px;
-    background: none;
-    border: none;
-    font-size: 17px;
-    color: #BDBDBD;
-    cursor: pointer;
-    padding: 2px 4px;
-  }
-  .star-btn.pinned { color: #F9A825; }
-  .star-btn:hover { color: #F57F17; }
-
-  .sys-toggle {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: #616161;
-    cursor: pointer;
-    user-select: none;
-  }
+  .sys-toggle { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
 
   .panel {
     background: #fff;
     border-radius: 2px;
-    box-shadow: 0 1px 2px rgba(0,0,0,0.16);
+    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
     padding: 22px;
     margin-bottom: 18px;
   }
@@ -1057,58 +1464,184 @@ STORE_HTML = r"""<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     padding: 9px 0;
-    border-bottom: 1px solid #F0F0F0;
+    border-bottom: 1px solid #ECEFF1;
     font-size: 13px;
   }
   .pkg-row:last-child { border-bottom: none; }
 
-  /* Details Modal */
-  .modal-bg {
+  /* Full App Store Page (Pre-Android 7 Play Store Detail Aesthetic in Chromium Blue) */
+  .sp-wrap { max-width: 860px; margin: 0 auto; background: #fff; min-height: 100%; }
+  .sp-hero {
+    height: 190px;
+    position: relative;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .sp-hero-bg {
+    position: absolute;
+    inset: -20px;
+    background-size: cover;
+    background-position: center;
+    filter: blur(18px) brightness(0.75);
+    opacity: 0.55;
+  }
+  .sp-hero-geo {
+    position: relative;
+    z-index: 1;
+    width: 112px;
+    height: 112px;
+    object-fit: contain;
+    filter: drop-shadow(0 8px 18px rgba(0,0,0,0.32));
+  }
+  .sp-nav {
+    position: absolute;
+    top: 14px;
+    left: 14px;
+    right: 14px;
+    z-index: 2;
+    display: flex;
+    justify-content: space-between;
+  }
+  .sp-circle-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(0,0,0,0.32);
+    color: #fff;
+    font-size: 18px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .sp-circle-btn:hover { background: rgba(0,0,0,0.5); }
+
+  .sp-head { padding: 20px 28px 16px 28px; display: flex; gap: 20px; align-items: flex-start; }
+  .sp-icon { width: 82px; height: 82px; object-fit: contain; flex-shrink: 0; border-radius: 10px; }
+  .sp-title { font-size: 26px; font-weight: 500; margin: 0 0 4px 0; color: var(--text); }
+  .sp-pub { font-size: 14px; color: var(--chr-primary); font-weight: 500; margin-bottom: 6px; }
+  .sp-badge-line { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sp-pill {
+    display: inline-block;
+    border: 1px solid var(--divider);
+    padding: 1px 7px;
+    border-radius: 2px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #3C4043;
+    background: #F8F9FA;
+  }
+
+  .sp-actions { padding: 4px 28px 20px 28px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .sp-actions .btn { padding: 11px 22px; font-size: 13px; min-width: 140px; }
+
+  .sp-divider { height: 1px; background: var(--divider); margin: 0 28px; }
+
+  /* 4 Circular Stat Badges (Modeled on classic Play Store detail page) */
+  .sp-badges {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    padding: 20px 28px;
+    text-align: center;
+  }
+  .sp-stat-circle {
+    width: 62px;
+    height: 62px;
+    border-radius: 50%;
+    border: 2.5px solid var(--chr-primary);
+    margin: 0 auto 8px auto;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    color: var(--text);
+    font-weight: 600;
+    font-size: 13px;
+    line-height: 1.1;
+  }
+  .sp-stat-circle.solid {
+    background: var(--chr-primary);
+    color: #fff;
+    border-color: var(--chr-primary);
+  }
+  .sp-stat-circle.oct {
+    border-radius: 16px;
+    background: var(--chr-tint);
+    border-color: var(--chr-primary);
+    color: var(--chr-tint-text);
+    font-size: 11px;
+    padding: 4px;
+    word-break: break-all;
+  }
+  .sp-stat-label { font-size: 12px; color: var(--muted); }
+
+  .sp-tagline {
+    text-align: center;
+    font-size: 15px;
+    color: #3C4043;
+    padding: 18px 28px;
+    margin: 0;
+  }
+  .sp-info-box {
+    background: var(--chr-tint);
+    padding: 18px 28px;
+    margin: 0 0 8px 0;
+  }
+  .sp-info-title { font-size: 12px; font-weight: 700; text-transform: uppercase; color: var(--chr-tint-text); letter-spacing: 0.5px; margin-bottom: 8px; }
+  .sp-info-list { margin: 0; padding-left: 18px; font-size: 13px; color: #3C4043; line-height: 1.6; }
+  .sp-info-list code { background: rgba(26,115,232,0.1); padding: 1px 5px; border-radius: 2px; font-size: 12px; }
+
+  .sp-readmore-wrap { text-align: center; padding: 10px 28px 18px 28px; }
+  .sp-readmore {
+    background: none;
+    border: none;
+    color: var(--chr-primary);
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    cursor: pointer;
+  }
+  .sp-full-desc {
+    display: none;
+    padding: 0 28px 20px 28px;
+    font-size: 13px;
+    color: #3C4043;
+    line-height: 1.6;
+    white-space: pre-wrap;
+    border-bottom: 1px solid var(--divider);
+  }
+  .sp-full-desc.open { display: block; }
+
+  .sp-shots-sec { padding: 18px 28px 12px 28px; }
+  .sp-shots { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 8px; }
+  .sp-shot {
+    height: 190px;
+    border-radius: 2px;
+    box-shadow: 0 1px 4px rgba(0,0,0,0.22);
+    cursor: zoom-in;
+    flex-shrink: 0;
+  }
+
+  .sp-similar { padding: 18px 28px 28px 28px; background: var(--canvas); border-top: 1px solid var(--divider); }
+
+  /* Screenshot Lightbox */
+  #lightbox {
     position: fixed;
     inset: 0;
-    background: rgba(0,0,0,0.45);
+    background: rgba(0,0,0,0.82);
     display: none;
     align-items: center;
     justify-content: center;
-    z-index: 50;
+    z-index: 90;
+    cursor: zoom-out;
   }
-  .modal-bg.open { display: flex; }
-  .modal {
-    background: #fff;
-    width: 520px;
-    max-width: 92vw;
-    border-radius: 2px;
-    box-shadow: 0 8px 24px rgba(0,0,0,0.3);
-    overflow: hidden;
-  }
-  .modal-head {
-    display: flex;
-    gap: 18px;
-    padding: 22px;
-    border-bottom: 1px solid var(--divider);
-    align-items: center;
-  }
-  .modal-head img { width: 72px; height: 72px; object-fit: contain; }
-  .modal-body { padding: 18px 22px; font-size: 13px; color: #424242; line-height: 1.5; }
-  .modal-cmd {
-    background: #F5F5F5;
-    border: 1px solid #E0E0E0;
-    padding: 8px 10px;
-    font-family: monospace;
-    font-size: 12px;
-    border-radius: 2px;
-    word-break: break-all;
-    margin-top: 10px;
-  }
-  .modal-foot {
-    padding: 14px 22px;
-    background: #FAFAFA;
-    border-top: 1px solid var(--divider);
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
+  #lightbox.open { display: flex; }
+  #lightbox img { max-width: 92vw; max-height: 90vh; border-radius: 2px; box-shadow: 0 8px 30px rgba(0,0,0,0.6); }
 
   /* Live APT Progress Box */
   #task-box {
@@ -1119,20 +1652,20 @@ STORE_HTML = r"""<!DOCTYPE html>
     max-width: 92vw;
     background: #fff;
     border-radius: 2px;
-    box-shadow: 0 4px 16px rgba(0,0,0,0.28);
-    border-top: 3px solid var(--play-green);
+    box-shadow: 0 4px 16px rgba(0,0,0,0.26);
+    border-top: 3px solid var(--chr-primary);
     padding: 14px 16px;
     display: none;
     z-index: 60;
   }
-  #task-box.error { border-top-color: var(--play-red); }
-  .prog-track { width: 100%; height: 5px; background: #E0E0E0; margin: 10px 0 8px 0; overflow: hidden; }
-  .prog-fill { height: 100%; width: 0%; background: var(--play-green); transition: width 0.25s; }
-  #task-box.error .prog-fill { background: var(--play-red); }
+  #task-box.error { border-top-color: var(--chr-red); }
+  .prog-track { width: 100%; height: 5px; background: #DADCE0; margin: 10px 0 8px 0; overflow: hidden; }
+  .prog-fill { height: 100%; width: 0%; background: var(--chr-primary); transition: width 0.25s; }
+  #task-box.error .prog-fill { background: var(--chr-red); }
   .log-box {
     margin-top: 8px;
-    background: #212121;
-    color: #E0E0E0;
+    background: #202124;
+    color: #E8EAED;
     font-family: monospace;
     font-size: 11px;
     padding: 8px;
@@ -1148,11 +1681,11 @@ STORE_HTML = r"""<!DOCTYPE html>
 <body>
 
 <div class="topbar">
-  <div class="brand" onclick="switchView('discover')">
+  <div class="brand" onclick="goHome()">
     <img src="/store-icon.png" alt="Store">
     <div>
       <div class="brand-title">ChromiumOS Super</div>
-      <div class="brand-sub">Store Front &amp; Launcher</div>
+      <div class="brand-sub">App Store</div>
     </div>
   </div>
   <div class="search-wrap">
@@ -1161,7 +1694,6 @@ STORE_HTML = r"""<!DOCTYPE html>
   </div>
   <div class="top-actions">
     <button id="install-store-btn" class="top-btn" style="display:none;" onclick="installStorePWA()">Pin Store</button>
-    <button class="top-btn" onclick="pinShortcutsDrawer()">Pin Shortcuts</button>
   </div>
 </div>
 
@@ -1177,11 +1709,8 @@ STORE_HTML = r"""<!DOCTYPE html>
       <span>Installed Apps</span><span class="rail-badge" id="badge-apps">0</span>
     </div>
     <div class="rail-sep"></div>
-    <div class="rail-item" id="nav-shortcuts" onclick="switchView('shortcuts')">
-      <span>Desktop Shortcuts</span>
-    </div>
     <div class="rail-item" id="nav-updates" onclick="switchView('updates')">
-      <span>My Apps &amp; Updates</span><span class="rail-badge" id="badge-updates" style="display:none;background:#00897B;">0</span>
+      <span>My Apps &amp; Updates</span><span class="rail-badge" id="badge-updates" style="display:none;background:#1557B0;">0</span>
     </div>
     <div class="rail-footer">
       <b>ChromiumOS Super</b><br>
@@ -1197,31 +1726,15 @@ STORE_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
-<div class="modal-bg" id="modal-bg" onclick="if(event.target===this) closeModal()">
-  <div class="modal">
-    <div class="modal-head">
-      <div id="m-icon-wrap"></div>
-      <div style="min-width:0;flex:1;">
-        <div id="m-name" style="font-size:20px;font-weight:500;"></div>
-        <div id="m-cat" style="font-size:12px;color:#689F38;font-weight:600;margin-top:3px;"></div>
-        <div id="m-pkg" style="font-size:12px;color:#757575;margin-top:2px;"></div>
-      </div>
-    </div>
-    <div class="modal-body">
-      <div id="m-desc"></div>
-      <div class="modal-cmd" id="m-cmd" style="display:none;"></div>
-    </div>
-    <div class="modal-foot" id="m-foot"></div>
-  </div>
-</div>
+<div id="lightbox" onclick="this.classList.remove('open')"><img id="lightbox-img" src="" alt=""></div>
 
 <div id="task-box">
   <div style="display:flex;justify-content:space-between;align-items:center;">
     <b id="t-title" style="font-size:13px;">Working...</b>
-    <span id="t-pct" style="font-size:12px;color:#689F38;font-weight:600;">0%</span>
+    <span id="t-pct" style="font-size:12px;color:#1A73E8;font-weight:600;">0%</span>
   </div>
   <div class="prog-track"><div class="prog-fill" id="t-fill"></div></div>
-  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#757575;">
+  <div style="display:flex;justify-content:space-between;align-items:center;font-size:11px;color:#5F6368;">
     <span id="t-queue"></span>
     <div>
       <button class="btn btn-flat" style="padding:3px 7px;font-size:10px;" onclick="toggleLogs()">Details</button>
@@ -1232,36 +1745,17 @@ STORE_HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
-const HERO_SLIDES = [
-  {
-    kicker: "Featured Spotlight",
-    title: "PC Gaming with Steam & Proton",
-    desc: "Run Steam titles and indie classics directly inside ChromiumOS Super with automatic audio sharing, lower UI overhead, and Shelf pinning.",
-    pkg: "steam-installer",
-    color: "#1B2838",
-    label: "STEAM"
-  },
-  {
-    kicker: "Editor's Pick • Media",
-    title: "VLC Media Player",
-    desc: "Smooth local video, audio, and network streaming wired right through the non-blocking ChromeOS CRAS audio bridge.",
-    pkg: "vlc",
-    color: "#EF6C00",
-    label: "VLC"
-  },
-  {
-    kicker: "Creative & Productivity",
-    title: "GIMP & LibreOffice Suite",
-    desc: "Desktop-class photo editing, vector design, and office documents integrated natively alongside ChromeOS MyFiles.",
-    pkg: "gimp",
-    color: "#00897B",
-    label: "STUDIO"
-  }
+const HERO_CANDIDATES = [
+  { pkg: "steam-installer", kicker: "Featured Spotlight • Gaming", title: "PC Gaming with Steam & Proton", color: "#1B2838" },
+  { pkg: "vlc", kicker: "Editor's Pick • Media", title: "VLC Media Player", color: "#E65100" },
+  { pkg: "gimp", kicker: "Creative Studio • Graphics", title: "GIMP Photo Editor", color: "#455A64" },
+  { pkg: "libreoffice", kicker: "Productivity • Office", title: "LibreOffice Suite", color: "#1967D2" },
+  { pkg: "blender", kicker: "3D & Animation", title: "Blender Studio", color: "#D84315" },
+  { pkg: "krita", kicker: "Digital Painting", title: "Krita Studio", color: "#5E35B1" }
 ];
 
 let allApps = [];
 let featured = [];
-let shortcuts = [];
 let upgradable = [];
 let hostVersion = "unknown";
 let currentView = "discover";
@@ -1269,6 +1763,8 @@ let currentCat = "Home";
 let heroIdx = 0;
 let showSystem = false;
 let searchResults = null;
+let layoutMode = localStorage.getItem('superos_layout') || 'tiles';
+let detailRoute = null; // {type: 'app'|'pkg', id: '...'}
 let deferredStorePrompt = null;
 let lastProgressDone = true;
 
@@ -1276,9 +1772,7 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 if ('launchQueue' in window) {
-  window.launchQueue.setConsumer(() => {
-    try { window.focus(); } catch (e) {}
-  });
+  window.launchQueue.setConsumer(() => { try { window.focus(); } catch (e) {} });
 }
 
 window.addEventListener('beforeinstallprompt', (e) => {
@@ -1303,20 +1797,81 @@ function visibleInstalledApps() {
   return showSystem ? allApps : allApps.filter(a => !a.is_system);
 }
 
-async function init() {
-  await Promise.all([refreshApps(), refreshShortcuts(), refreshFeatured(), refreshUpgradable()]);
+function uninstalledFeatured() {
+  return featured.filter(f => !f.installed && !f.installed_id);
+}
+
+function setLayout(mode) {
+  layoutMode = mode;
+  localStorage.setItem('superos_layout', mode);
   render();
+}
+
+function layoutToggleHTML() {
+  return `
+    <div class="layout-toggle" title="Switch layout">
+      <button class="layout-btn ${layoutMode==='tiles'?'active':''}" onclick="setLayout('tiles')">&#9638; Tiles</button>
+      <button class="layout-btn ${layoutMode==='list'?'active':''}" onclick="setLayout('list')">&#9776; List</button>
+    </div>
+  `;
+}
+
+function updateNavHighlight(view) {
+  document.querySelectorAll('.rail-item').forEach(el => el.classList.remove('active'));
+  const nav = document.getElementById('nav-' + view);
+  if (nav) nav.classList.add('active');
+}
+
+function parseHash() {
+  const h = location.hash || '';
+  if (h.startsWith('#/app/')) return { type: 'app', id: decodeURIComponent(h.slice(6)) };
+  if (h.startsWith('#/pkg/')) return { type: 'pkg', id: decodeURIComponent(h.slice(6)) };
+  return null;
+}
+
+window.addEventListener('hashchange', () => {
+  detailRoute = parseHash();
+  if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
+  else render();
+});
+
+function goHome() {
+  detailRoute = null;
+  searchResults = null;
+  document.getElementById('search-input').value = '';
+  if (location.hash) location.hash = '';
+  switchView('discover', 'Home');
+}
+
+function openAppPage(appId) {
+  location.hash = '#/app/' + encodeURIComponent(appId);
+}
+
+function openPkgPage(pkgName) {
+  location.hash = '#/pkg/' + encodeURIComponent(pkgName);
+}
+
+function goBackFromDetail() {
+  if (history.length > 1) {
+    history.back();
+  } else {
+    detailRoute = null;
+    location.hash = '';
+    render();
+  }
+}
+
+async function init() {
+  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
+  detailRoute = parseHash();
+  if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
+  else render();
 }
 
 async function refreshApps() {
   const res = await fetch('/api/apps');
   allApps = await res.json();
   document.getElementById('badge-apps').innerText = allApps.filter(a => !a.is_system).length;
-}
-
-async function refreshShortcuts() {
-  const res = await fetch('/api/shortcuts');
-  shortcuts = await res.json();
 }
 
 async function refreshFeatured() {
@@ -1342,23 +1897,19 @@ async function refreshUpgradable() {
 }
 
 function switchView(view, cat) {
+  detailRoute = null;
+  if (location.hash) history.pushState('', document.title, window.location.pathname + window.location.search);
   currentView = view;
   currentCat = cat || (view === 'discover' ? 'Home' : 'All');
   if (view !== 'discover') searchResults = null;
-  document.querySelectorAll('.rail-item').forEach(el => el.classList.remove('active', 'blue', 'teal'));
-  const nav = document.getElementById('nav-' + view);
-  if (nav) {
-    nav.classList.add('active');
-    if (view === 'shortcuts') nav.classList.add('blue');
-    if (view === 'updates') nav.classList.add('teal');
-  }
+  updateNavHighlight(view);
   render();
 }
 
 function onSearchInput() {
   const q = document.getElementById('search-input').value.trim();
   if (!q) searchResults = null;
-  if (currentView !== 'updates') render();
+  if (!detailRoute && currentView !== 'updates') render();
 }
 
 function onSearchKey(e) {
@@ -1368,38 +1919,50 @@ function onSearchKey(e) {
 async function triggerSearch() {
   const q = document.getElementById('search-input').value.trim();
   if (!q) { searchResults = null; render(); return; }
-  if (currentView === 'apps' || currentView === 'shortcuts') {
-    render();
-    return;
+  if (detailRoute) {
+    detailRoute = null;
+    history.pushState('', document.title, window.location.pathname + window.location.search);
   }
+  if (currentView === 'apps') { render(); return; }
   currentView = 'discover';
-  document.querySelectorAll('.rail-item').forEach(el => el.classList.remove('active', 'blue', 'teal'));
-  document.getElementById('nav-discover').classList.add('active');
+  updateNavHighlight('discover');
   const content = document.getElementById('content');
+  content.classList.remove('detail-mode');
   content.innerHTML = '<div class="empty">Searching Debian repositories for "' + esc(q) + '"...</div>';
   const res = await fetch('/api/search?q=' + encodeURIComponent(q));
   searchResults = await res.json();
   render();
 }
 
-function renderSubbar(tabs) {
+function renderSubbar(tabs, showToggle=true) {
   const sb = document.getElementById('subbar');
-  if (!tabs || !tabs.length) {
+  if ((!tabs || !tabs.length) && !showToggle) {
     sb.style.display = 'none';
     return;
   }
   sb.style.display = 'flex';
-  sb.innerHTML = tabs.map(t =>
+  const strip = (tabs || []).map(t =>
     `<div class="cat-tab ${currentCat===t?'active':''}" onclick="currentCat='${esc(t)}';searchResults=null;render()">${esc(t)}</div>`
   ).join('');
+  sb.innerHTML = `<div class="cat-strip">${strip}</div>${showToggle ? layoutToggleHTML() : ''}`;
+}
+
+function renderCollection(items, isStore=false) {
+  if (layoutMode === 'list') {
+    return `<div class="list-stack">${items.map(item => isStore ? storeListRow(item) : appListRow(item)).join('')}</div>`;
+  }
+  return `<div class="grid">${items.map(item => isStore ? storeTile(item) : appTile(item)).join('')}</div>`;
 }
 
 function render() {
-  const q = document.getElementById('search-input').value.trim().toLowerCase();
   const content = document.getElementById('content');
+  content.classList.remove('detail-mode');
+  const q = document.getElementById('search-input').value.trim().toLowerCase();
 
   if (currentView === 'discover') {
-    renderSubbar(['Home', 'Tools', 'Media', 'Graphics', 'Office', 'Internet', 'Games']);
+    const avail = uninstalledFeatured();
+    renderSubbar(['Home', 'Tools', 'Media', 'Graphics', 'Office', 'Internet', 'Games'], true);
+
     if (searchResults !== null) {
       content.innerHTML = `
         <div class="section-head">
@@ -1409,122 +1972,104 @@ function render() {
           </div>
           <button class="btn btn-flat" onclick="searchResults=null;document.getElementById('search-input').value='';render()">Back to Store Front</button>
         </div>
-        ${searchResults.length ? `<div class="grid wide">${searchResults.map(storeCard).join('')}</div>` : '<div class="empty">No packages matched your search.</div>'}
+        ${searchResults.length ? renderCollection(searchResults, true) : '<div class="empty">No packages matched your search.</div>'}
       `;
       return;
     }
 
     if (currentCat === 'Home' && !q) {
-      const slide = HERO_SLIDES[heroIdx];
-      const slidePkg = featured.find(f => f.name === slide.pkg);
-      const slideInstalledId = slidePkg ? slidePkg.installed_id : null;
-      const recommended = featured.slice(0, 6);
-      const mediaCreative = featured.filter(f => f.cat === 'Media' || f.cat === 'Graphics');
-      const toolsOffice = featured.filter(f => f.cat === 'Tools' || f.cat === 'Office' || f.cat === 'Internet');
-      const gamesRow = featured.filter(f => f.cat === 'Games');
-      const quickInstalled = visibleInstalledApps().slice(0, 6);
+      const heroSlides = HERO_CANDIDATES
+        .map(h => {
+          const pkg = avail.find(f => f.name === h.pkg);
+          return pkg ? { ...h, desc: pkg.desc, pkgObj: pkg } : null;
+        })
+        .filter(Boolean);
+      if (heroIdx >= heroSlides.length) heroIdx = 0;
 
-      content.innerHTML = `
-        <div class="hero">
-          <div class="hero-art" style="background:${slide.color};"><span>${esc(slide.label)}</span></div>
-          <div class="hero-body">
-            <div class="hero-kicker">${esc(slide.kicker)}</div>
-            <h1 class="hero-title">${esc(slide.title)}</h1>
-            <p class="hero-desc">${esc(slide.desc)}</p>
-            <div>
-              ${slideInstalledId
-                ? `<button class="btn btn-play" style="padding:10px 22px;" onclick="launchApp('${esc(slideInstalledId)}')">Open Now</button>`
-                : `<button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(slide.pkg)}')">Install</button>`
-              }
+      const recommended = avail.slice(0, 6);
+      const mediaCreative = avail.filter(f => f.cat === 'Media' || f.cat === 'Graphics');
+      const toolsOffice = avail.filter(f => f.cat === 'Tools' || f.cat === 'Office' || f.cat === 'Internet');
+      const gamesRow = avail.filter(f => f.cat === 'Games');
+
+      let html = '';
+      if (heroSlides.length) {
+        const s = heroSlides[heroIdx];
+        html += `
+          <div class="hero">
+            <div class="hero-art" style="background:${s.color};" onclick="openPkgPage('${esc(s.pkg)}')">
+              <img src="/api/pkg-icon/${encodeURIComponent(s.pkg)}" alt="">
+            </div>
+            <div class="hero-body">
+              <div class="hero-kicker">${esc(s.kicker)}</div>
+              <h1 class="hero-title" onclick="openPkgPage('${esc(s.pkg)}')">${esc(s.title)}</h1>
+              <p class="hero-desc">${esc(s.desc)}</p>
+              <div style="display:flex;gap:10px;">
+                <button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(s.pkg)}')">Install</button>
+                <button class="btn btn-outline" style="padding:10px 18px;" onclick="openPkgPage('${esc(s.pkg)}')">View Page</button>
+              </div>
             </div>
           </div>
-        </div>
-        <div class="hero-dots">
-          ${HERO_SLIDES.map((s, i) => `<button class="hero-dot ${i===heroIdx?'active':''}" onclick="heroIdx=${i};render()">${esc(s.label)}</button>`).join('')}
-        </div>
-
-        <div class="shelf">
-          <div class="section-head">
-            <div><h2 class="section-title">Recommended for You</h2></div>
-            <button class="more-btn" onclick="switchView('discover','Tools')">More</button>
+          <div class="hero-dots">
+            ${heroSlides.map((sl, i) => `<button class="hero-dot ${i===heroIdx?'active':''}" onclick="heroIdx=${i};render()">${esc(sl.pkgObj.title)}</button>`).join('')}
           </div>
-          <div class="grid store-row">${recommended.map(storeCard).join('')}</div>
-        </div>
+        `;
+      }
 
-        <div class="shelf">
-          <div class="section-head">
-            <div><h2 class="section-title">Media &amp; Creative</h2></div>
-            <button class="more-btn" onclick="switchView('discover','Media')">More</button>
-          </div>
-          <div class="grid store-row">${mediaCreative.map(storeCard).join('')}</div>
-        </div>
-
-        <div class="shelf">
-          <div class="section-head">
-            <div><h2 class="section-title">Essential Tools &amp; Office</h2></div>
-            <button class="more-btn" onclick="switchView('discover','Office')">More</button>
-          </div>
-          <div class="grid store-row">${toolsOffice.map(storeCard).join('')}</div>
-        </div>
-
-        <div class="shelf">
-          <div class="section-head">
-            <div><h2 class="section-title">Games &amp; Emulators</h2></div>
-            <button class="more-btn" onclick="switchView('games')">More</button>
-          </div>
-          <div class="grid store-row">${gamesRow.map(storeCard).join('')}</div>
-        </div>
-
-        ${quickInstalled.length ? `
-        <div class="shelf">
-          <div class="section-head">
-            <div><h2 class="section-title">Installed on This Device</h2></div>
-            <button class="more-btn" onclick="switchView('apps')">See All</button>
-          </div>
-          <div class="grid store-row">${quickInstalled.map(appCard).join('')}</div>
-        </div>` : ''}
-      `;
+      if (!avail.length) {
+        html += `<div class="panel" style="text-align:center;color:#5F6368;">All curated featured apps are already installed. Search any Debian package in the bar above to discover more!</div>`;
+      } else {
+        if (recommended.length) {
+          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Recommended for You</h2><button class="more-btn" onclick="switchView('discover','Tools')">More</button></div>${renderCollection(recommended, true)}</div>`;
+        }
+        if (mediaCreative.length) {
+          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Media &amp; Creative</h2><button class="more-btn" onclick="switchView('discover','Media')">More</button></div>${renderCollection(mediaCreative, true)}</div>`;
+        }
+        if (toolsOffice.length) {
+          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Essential Tools &amp; Office</h2><button class="more-btn" onclick="switchView('discover','Office')">More</button></div>${renderCollection(toolsOffice, true)}</div>`;
+        }
+        if (gamesRow.length) {
+          html += `<div class="shelf"><div class="section-head"><h2 class="section-title">Games &amp; Emulators</h2><button class="more-btn" onclick="switchView('games')">More</button></div>${renderCollection(gamesRow, true)}</div>`;
+        }
+      }
+      content.innerHTML = html;
     } else {
-      let list = featured.filter(f => (currentCat === 'Home' || f.cat === currentCat));
+      let list = avail.filter(f => (currentCat === 'Home' || f.cat === currentCat));
       if (q) list = list.filter(f => (f.title || f.name).toLowerCase().includes(q) || f.desc.toLowerCase().includes(q));
       content.innerHTML = `
         <div class="section-head">
           <div>
-            <h2 class="section-title">${esc(currentCat === 'Home' ? 'Matching Apps' : currentCat)}</h2>
-            <div class="section-sub">${q ? 'Press Enter or click Search to query all Debian APT repositories' : list.length + ' curated picks'}</div>
+            <h2 class="section-title">${esc(currentCat === 'Home' ? 'Matching Available Apps' : currentCat)}</h2>
+            <div class="section-sub">${q ? 'Press Enter to search the full Debian APT catalog' : list.length + ' apps not yet installed'}</div>
           </div>
-          ${q ? `<button class="btn btn-blue" onclick="triggerSearch()">Search All APT Packages</button>` : ''}
+          ${q ? `<button class="btn btn-play" onclick="triggerSearch()">Search All APT Packages</button>` : ''}
         </div>
-        ${list.length ? `<div class="grid wide">${list.map(storeCard).join('')}</div>` : '<div class="empty">No featured picks matched. Press Enter to search Debian APT repositories.</div>'}
+        ${list.length ? renderCollection(list, true) : '<div class="empty">Nothing left to install in this category. Press Enter to search Debian APT!</div>'}
       `;
     }
   } else if (currentView === 'games') {
-    renderSubbar([]);
+    renderSubbar([], true);
     let instGames = allApps.filter(a => !a.is_system && (a.category === 'Games' || a.name.toLowerCase().includes('steam')));
     if (q) instGames = instGames.filter(a => a.name.toLowerCase().includes(q));
-    const gamePicks = featured.filter(f => f.cat === 'Games');
+    const gamePicks = uninstalledFeatured().filter(f => f.cat === 'Games');
     content.innerHTML = `
       <div class="shelf">
         <div class="section-head"><h2 class="section-title">My Games &amp; Launchers</h2></div>
-        ${instGames.length ? `<div class="grid">${instGames.map(appCard).join('')}</div>` : '<div class="panel" style="color:#757575;">No games installed yet. Pick one from the catalog below.</div>'}
+        ${instGames.length ? renderCollection(instGames, false) : '<div class="panel" style="color:#5F6368;">No games installed yet. Browse available titles below.</div>'}
       </div>
-      <div class="shelf">
-        <div class="section-head"><h2 class="section-title">Discover Games</h2></div>
-        <div class="grid wide">${gamePicks.map(storeCard).join('')}</div>
-      </div>
+      ${gamePicks.length ? `<div class="shelf"><div class="section-head"><h2 class="section-title">Discover Games</h2></div>${renderCollection(gamePicks, true)}</div>` : ''}
     `;
   } else if (currentView === 'apps') {
     const base = visibleInstalledApps();
     const cats = ['All', ...Array.from(new Set(base.map(a => a.category))).sort()];
     if (!cats.includes(currentCat)) currentCat = 'All';
-    renderSubbar(cats);
+    renderSubbar(cats, true);
     let list = base.filter(a => (currentCat === 'All' || a.category === currentCat));
     if (q) list = list.filter(a => a.name.toLowerCase().includes(q) || a.binary.toLowerCase().includes(q));
     content.innerHTML = `
       <div class="section-head">
         <div>
           <h2 class="section-title">Installed Apps</h2>
-          <div class="section-sub">${list.length} applications shown</div>
+          <div class="section-sub">${list.length} applications on this device</div>
         </div>
         <div style="display:flex;align-items:center;gap:14px;">
           <label class="sys-toggle">
@@ -1534,41 +2079,27 @@ function render() {
           <button class="btn btn-flat" onclick="refreshApps().then(render)">Refresh</button>
         </div>
       </div>
-      ${list.length ? `<div class="grid">${list.map(appCard).join('')}</div>` : '<div class="empty">No matching installed apps. Try Discover to install software.</div>'}
-    `;
-  } else if (currentView === 'shortcuts') {
-    renderSubbar([]);
-    let list = shortcuts.map(id => allApps.find(a => a.id === id)).filter(Boolean);
-    if (q) list = list.filter(a => a.name.toLowerCase().includes(q));
-    content.innerHTML = `
-      <div class="section-head">
-        <div>
-          <h2 class="section-title">Desktop Shortcuts</h2>
-          <div class="section-sub">Star any app to add it here, or click "Pin Shortcuts" above to dock this quick-launch drawer on ChromeOS</div>
-        </div>
-        <button class="btn btn-blue" onclick="pinShortcutsDrawer()">Pin Drawer to Shelf</button>
-      </div>
-      ${list.length ? `<div class="grid">${list.map(appCard).join('')}</div>` : '<div class="empty">No shortcuts pinned yet. Click the ★ icon on any app in Installed Apps to add it here.</div>'}
+      ${list.length ? renderCollection(list, false) : '<div class="empty">No matching installed apps.</div>'}
     `;
   } else if (currentView === 'updates') {
-    renderSubbar([]);
+    renderSubbar([], false);
     content.innerHTML = `
       <div class="panel">
         <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
           <div>
             <h2 style="margin:0 0 4px 0;font-weight:500;">Debian App &amp; System Updates</h2>
-            <div style="font-size:13px;color:#757575;">${upgradable.length} package update(s) currently available</div>
+            <div style="font-size:13px;color:#5F6368;">${upgradable.length} package update(s) available</div>
           </div>
           <div style="display:flex;gap:8px;">
             <button class="btn btn-flat" onclick="refreshUpgradable().then(render)">Check Again</button>
             <button class="btn btn-play" onclick="runUpdateAll()">Update All</button>
           </div>
         </div>
-        ${upgradable.length ? `<div style="margin-top:16px;">${upgradable.map(u => `<div class="pkg-row"><b>${esc(u.name)}</b><span style="color:#757575;font-family:monospace;">${esc(u.version)}</span></div>`).join('')}</div>` : '<div style="margin-top:16px;color:#689F38;font-size:13px;">All installed Debian packages are up to date.</div>'}
+        ${upgradable.length ? `<div style="margin-top:16px;">${upgradable.map(u => `<div class="pkg-row"><b>${esc(u.name)}</b><span style="color:#5F6368;font-family:monospace;">${esc(u.version)}</span></div>`).join('')}</div>` : '<div style="margin-top:16px;color:#1A73E8;font-size:13px;">All installed Debian packages are up to date.</div>'}
       </div>
       <div class="panel">
         <h3 style="margin:0 0 6px 0;font-weight:500;">ChromiumOS Super Host OTA</h3>
-        <div style="font-size:13px;color:#616161;line-height:1.5;">
+        <div style="font-size:13px;color:#5F6368;line-height:1.5;">
           Installed host layer version: <b>${esc(hostVersion)}</b><br>
           To pull host and wrapper updates from GitHub without touching Debian apps or files, run <code>update-superos</code> in Crosh.
         </div>
@@ -1577,124 +2108,236 @@ function render() {
   }
 }
 
-function appCard(app) {
-  const isPinned = shortcuts.includes(app.id);
+function appTile(app) {
   return `
     <div class="card">
-      <button class="star-btn ${isPinned?'pinned':''}" title="${isPinned?'Remove from Desktop Shortcuts':'Add to Desktop Shortcuts'}" onclick="toggleShortcut('${esc(app.id)}')">${isPinned?'★':'☆'}</button>
-      <div class="card-click" onclick="openAppModal('${esc(app.id)}')">
+      <div class="card-click" onclick="openAppPage('${esc(app.id)}')">
         <div class="card-icon-wrap">
-          <img class="card-icon" src="/api/icon/${encodeURIComponent(app.id)}" alt="">
+          <img class="card-icon" loading="lazy" src="/api/icon/${encodeURIComponent(app.id)}" alt="">
         </div>
         <div class="card-title" title="${esc(app.name)}">${esc(app.name)}</div>
         <div class="card-meta">${esc(app.category)}</div>
       </div>
       <div class="card-actions">
-        <button class="btn btn-play" onclick="launchApp('${esc(app.id)}')">Open</button>
+        <button class="btn btn-play btn-flex" onclick="launchApp('${esc(app.id)}')">Open</button>
         <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
       </div>
     </div>
   `;
 }
 
-function storeCard(pkg) {
-  const title = pkg.title || pkg.name;
-  const col = pkg.color || '#689F38';
-  const badge = pkg.badge || title.slice(0, 2).toUpperCase();
-  const iconHtml = pkg.installed_id
-    ? `<img class="card-icon" src="/api/icon/${encodeURIComponent(pkg.installed_id)}" alt="">`
-    : `<div class="badge-tile" style="background:${esc(col)};">${esc(badge)}</div>`;
-
+function appListRow(app) {
   return `
-    <div class="card">
-      <div class="card-click" onclick="openPkgModal('${esc(pkg.name)}')">
-        <div class="card-icon-wrap">${iconHtml}</div>
-        <div class="card-title" title="${esc(title)}">${esc(title)}</div>
-        <div class="card-meta">${esc(pkg.cat || 'Debian Package')}</div>
+    <div class="list-row">
+      <div class="row-click" onclick="openAppPage('${esc(app.id)}')">
+        <img class="row-icon" loading="lazy" src="/api/icon/${encodeURIComponent(app.id)}" alt="">
+        <div class="row-info">
+          <div class="row-title">${esc(app.name)}</div>
+          <div class="row-meta">${esc(app.category)}</div>
+          <div class="row-desc">${esc(app.comment || app.binary)}</div>
+        </div>
       </div>
-      <div class="card-actions">
-        ${pkg.installed_id
-          ? `<button class="btn btn-play" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
-          : (pkg.installed
-              ? `<button class="btn btn-flat" style="flex:1;color:#689F38;" onclick="switchView('apps')">Installed</button>`
-              : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`
-            )
-        }
+      <div class="row-actions">
+        <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
+        <button class="btn btn-play" onclick="launchApp('${esc(app.id)}')">Open</button>
       </div>
     </div>
   `;
 }
 
-function openAppModal(appId) {
-  const app = allApps.find(a => a.id === appId);
-  if (!app) return;
-  const isPinned = shortcuts.includes(app.id);
-  document.getElementById('m-icon-wrap').innerHTML = `<img src="/api/icon/${encodeURIComponent(app.id)}" alt="">`;
-  document.getElementById('m-name').innerText = app.name;
-  document.getElementById('m-cat').innerText = app.category;
-  document.getElementById('m-pkg').innerText = 'App ID: ' + app.id + ' • Shelf Port: ' + app.port;
-  document.getElementById('m-desc').innerText = app.comment || 'Installed Debian application managed by ChromiumOS Super.';
-  const cmdEl = document.getElementById('m-cmd');
-  cmdEl.style.display = 'block';
-  cmdEl.innerText = 'super ' + app.exec_tokens.join(' ');
-  document.getElementById('m-foot').innerHTML = `
-    <button class="btn btn-danger" onclick="removeApp('${esc(app.id)}', '${esc(app.name)}')">Uninstall</button>
-    <button class="btn btn-flat" onclick="toggleShortcut('${esc(app.id)}');openAppModal('${esc(app.id)}')">${isPinned?'Unstar Shortcut':'Add Shortcut'}</button>
-    <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin to Shelf</button>
-    <button class="btn btn-play" style="flex:0;" onclick="launchApp('${esc(app.id)}');closeModal()">Open</button>
-  `;
-  document.getElementById('modal-bg').classList.add('open');
-}
-
-function openPkgModal(pkgName) {
-  const pkg = (searchResults || []).find(p => p.name === pkgName) || featured.find(p => p.name === pkgName);
-  if (!pkg) return;
-  if (pkg.installed_id) { openAppModal(pkg.installed_id); return; }
+function storeTile(pkg) {
   const title = pkg.title || pkg.name;
-  const col = pkg.color || '#689F38';
-  const badge = pkg.badge || title.slice(0, 2).toUpperCase();
-  document.getElementById('m-icon-wrap').innerHTML = `<div class="badge-tile" style="background:${esc(col)};">${esc(badge)}</div>`;
-  document.getElementById('m-name').innerText = title;
-  document.getElementById('m-cat').innerText = pkg.cat || 'Debian Repository';
-  document.getElementById('m-pkg').innerText = 'APT Package: ' + pkg.name;
-  document.getElementById('m-desc').innerText = pkg.desc || 'Installable Debian repository package.';
-  document.getElementById('m-cmd').style.display = 'none';
-  document.getElementById('m-foot').innerHTML = `
-    <button class="btn btn-flat" onclick="closeModal()">Close</button>
-    ${pkg.installed
-      ? `<button class="btn btn-flat" style="color:#689F38;" onclick="closeModal();switchView('apps')">Installed</button>`
-      : `<button class="btn btn-play" style="flex:0;" onclick="installPkg('${esc(pkg.name)}');closeModal()">Install</button>`
-    }
+  const iconSrc = pkg.installed_id
+    ? `/api/icon/${encodeURIComponent(pkg.installed_id)}`
+    : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const clickFn = pkg.installed_id ? `openAppPage('${esc(pkg.installed_id)}')` : `openPkgPage('${esc(pkg.name)}')`;
+  const btnHtml = pkg.installed_id
+    ? `<button class="btn btn-play btn-flex" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
+    : (pkg.installed
+        ? `<button class="btn btn-flat btn-flex" onclick="${clickFn}">Installed</button>`
+        : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+  return `
+    <div class="card">
+      <div class="card-click" onclick="${clickFn}">
+        <div class="card-icon-wrap">
+          <img class="card-icon" loading="lazy" src="${iconSrc}" alt="">
+        </div>
+        <div class="card-title" title="${esc(title)}">${esc(title)}</div>
+        <div class="card-meta">${esc(pkg.cat || 'Debian Package')}</div>
+      </div>
+      <div class="card-actions">${btnHtml}</div>
+    </div>
   `;
-  document.getElementById('modal-bg').classList.add('open');
 }
 
-function closeModal() {
-  document.getElementById('modal-bg').classList.remove('open');
+function storeListRow(pkg) {
+  const title = pkg.title || pkg.name;
+  const iconSrc = pkg.installed_id
+    ? `/api/icon/${encodeURIComponent(pkg.installed_id)}`
+    : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const clickFn = pkg.installed_id ? `openAppPage('${esc(pkg.installed_id)}')` : `openPkgPage('${esc(pkg.name)}')`;
+  const btnHtml = pkg.installed_id
+    ? `<button class="btn btn-play" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
+    : (pkg.installed
+        ? `<button class="btn btn-flat" onclick="${clickFn}">Installed</button>`
+        : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+  return `
+    <div class="list-row">
+      <div class="row-click" onclick="${clickFn}">
+        <img class="row-icon" loading="lazy" src="${iconSrc}" alt="">
+        <div class="row-info">
+          <div class="row-title">${esc(title)}</div>
+          <div class="row-meta">${esc(pkg.cat || pkg.name)}</div>
+          <div class="row-desc">${esc(pkg.desc || 'Debian repository package')}</div>
+        </div>
+      </div>
+      <div class="row-actions">${btnHtml}</div>
+    </div>
+  `;
 }
 
-async function toggleShortcut(appId) {
-  if (shortcuts.includes(appId)) shortcuts = shortcuts.filter(x => x !== appId);
-  else shortcuts.push(appId);
-  await fetch('/api/shortcuts', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(shortcuts),
-  });
-  render();
+async function openStorePage(type, id) {
+  const sb = document.getElementById('subbar');
+  sb.style.display = 'none';
+  const content = document.getElementById('content');
+  content.classList.add('detail-mode');
+  content.innerHTML = '<div class="empty">Loading store page...</div>';
+
+  const qs = type === 'app' ? ('app_id=' + encodeURIComponent(id)) : ('pkg=' + encodeURIComponent(id));
+  const res = await fetch('/api/details?' + qs);
+  const d = await res.json();
+
+  // Pick header tint using deterministic Chromium-friendly deep shade
+  const tints = ['#1A73E8', '#174EA6', '#1967D2', '#185ABC', '#283593', '#0277BD'];
+  let hash = 0;
+  for (let i = 0; i < (d.title || '').length; i++) hash = (hash * 31 + d.title.charCodeAt(i)) | 0;
+  const heroBg = tints[Math.abs(hash) % tints.length];
+
+  const shortVer = (d.version || '—').split('-')[0].split(':').pop().slice(0, 12);
+  const similar = (d.installed ? allApps.filter(a => !a.is_system && a.id !== d.app_id && a.category === d.category)
+                               : uninstalledFeatured().filter(f => f.name !== d.package && f.cat === d.category)).slice(0, 4);
+
+  const actionBtns = d.installed
+    ? `
+      <button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
+      <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
+      <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>
+    `
+    : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}')">Install</button>`;
+
+  const infoItems = [];
+  if (d.package) infoItems.push(`<li>Package: <code>${esc(d.package)}</code> (${esc(d.arch)})</li>`);
+  if (d.installed_size && d.installed_size !== '—') infoItems.push(`<li>Installed size: ${esc(d.installed_size)}</li>`);
+  if (d.exec_cmd) infoItems.push(`<li>Launch command: <code>${esc(d.exec_cmd)}</code></li>`);
+  if (d.homepage) infoItems.push(`<li>Homepage: <a href="${esc(d.homepage)}" target="_blank" style="color:#1967D2;">${esc(d.homepage)}</a></li>`);
+
+  const extraDescParts = [];
+  if (d.description) extraDescParts.push(d.description);
+  if (d.depends) extraDescParts.push('\nDependencies:\n' + d.depends);
+  const extraDesc = extraDescParts.join('\n').trim();
+
+  content.innerHTML = `
+    <div class="sp-wrap">
+      <div class="sp-hero" style="background:${heroBg};">
+        <div class="sp-hero-bg" id="sp-hero-bg" style="background-image:url('${d.icon_url}');"></div>
+        <div class="sp-nav">
+          <button class="sp-circle-btn" onclick="goBackFromDetail()" title="Back">&#8592;</button>
+          <button class="sp-circle-btn" onclick="document.getElementById('search-input').focus()" title="Search">&#128269;</button>
+        </div>
+        <img class="sp-hero-geo" src="${d.icon_url}" alt="">
+      </div>
+
+      <div class="sp-head">
+        <img class="sp-icon" src="${d.icon_url}" alt="">
+        <div style="min-width:0;flex:1;">
+          <h1 class="sp-title">${esc(d.title)}</h1>
+          <div class="sp-pub">${esc(d.publisher)}</div>
+          <div class="sp-badge-line">
+            <span class="sp-pill">${d.installed ? 'INSTALLED' : 'APT'}</span>
+            <span>${esc(d.category)}</span>
+            ${d.section ? `<span>&bull; ${esc(d.section)}</span>` : ''}
+          </div>
+        </div>
+      </div>
+
+      <div class="sp-actions">${actionBtns}</div>
+      <div class="sp-divider"></div>
+
+      <div class="sp-badges">
+        <div>
+          <div class="sp-stat-circle">${esc(d.download_size)}</div>
+          <div class="sp-stat-label">${d.installed ? 'Disk / Pkg' : 'Download'}</div>
+        </div>
+        <div>
+          <div class="sp-stat-circle oct">${esc(shortVer)}</div>
+          <div class="sp-stat-label">Version</div>
+        </div>
+        <div>
+          <div class="sp-stat-circle solid">&#10003;</div>
+          <div class="sp-stat-label">${esc(d.category)}</div>
+        </div>
+        <div>
+          <div class="sp-stat-circle solid" style="background:#4285F4;border-color:#4285F4;">${d.installed ? 'SHF' : 'DEB'}</div>
+          <div class="sp-stat-label">${d.installed ? 'Shelf Ready' : 'Debian Repo'}</div>
+        </div>
+      </div>
+
+      <div class="sp-divider"></div>
+      <p class="sp-tagline">${esc(d.summary)}</p>
+
+      <div class="sp-info-box">
+        <div class="sp-info-title">Package Details</div>
+        <ul class="sp-info-list">${infoItems.join('') || '<li>Managed by ChromiumOS Super</li>'}</ul>
+      </div>
+
+      ${extraDesc ? `
+        <div class="sp-readmore-wrap">
+          <button class="sp-readmore" id="sp-rm-btn" onclick="const b=document.getElementById('sp-full');b.classList.toggle('open');this.innerText=b.classList.contains('open')?'Show Less':'Read More'">Read More</button>
+        </div>
+        <div class="sp-full-desc" id="sp-full">${esc(extraDesc)}</div>
+      ` : ''}
+
+      <div class="sp-shots-sec" id="sp-shots-sec" style="display:none;">
+        <div class="sp-shots" id="sp-shots"></div>
+      </div>
+
+      ${similar.length ? `
+        <div class="sp-similar">
+          <div class="section-head"><h2 class="section-title">Similar in ${esc(d.category)}</h2></div>
+          <div class="grid">${similar.map(item => d.installed ? appTile(item) : storeTile(item)).join('')}</div>
+        </div>
+      ` : ''}
+    </div>
+  `;
+
+  // Load real screenshots asynchronously so Store Page opens instantly
+  if (d.package) {
+    try {
+      const sres = await fetch('/api/screenshots/' + encodeURIComponent(d.package));
+      const shots = await sres.json();
+      if (Array.isArray(shots) && shots.length && detailRoute) {
+        const sec = document.getElementById('sp-shots-sec');
+        const box = document.getElementById('sp-shots');
+        const bg = document.getElementById('sp-hero-bg');
+        if (sec && box) {
+          if (bg) bg.style.backgroundImage = `url('${shots[0].large}')`;
+          box.innerHTML = shots.map(s =>
+            `<img class="sp-shot" loading="lazy" src="${esc(s.thumb)}" onclick="openLightbox('${esc(s.large)}')" alt="Screenshot">`
+          ).join('');
+          sec.style.display = 'block';
+        }
+      }
+    } catch (e) {}
+  }
 }
 
-function launchApp(appId) {
-  fetch('/api/exec/' + encodeURIComponent(appId));
+function openLightbox(url) {
+  document.getElementById('lightbox-img').src = url;
+  document.getElementById('lightbox').classList.add('open');
 }
 
-function pinApp(port, appId) {
-  window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), 'superos_pin_' + port);
-}
-
-function pinShortcutsDrawer() {
-  window.open('http://127.0.0.1:18000/pin', 'superos_pin_18000');
-}
+function launchApp(appId) { fetch('/api/exec/' + encodeURIComponent(appId)); }
+function pinApp(port, appId) { window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), 'superos_pin_' + port); }
 
 async function installPkg(pkg) {
   await fetch('/api/install/' + encodeURIComponent(pkg));
@@ -1703,7 +2346,6 @@ async function installPkg(pkg) {
 
 async function removeApp(appId, name) {
   if (!confirm('Uninstall ' + name + '?')) return;
-  closeModal();
   await fetch('/api/remove/' + encodeURIComponent(appId));
   pollProgress();
 }
@@ -1756,7 +2398,8 @@ async function pollProgress() {
         setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
       }
       await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
-      render();
+      if (detailRoute) openStorePage(detailRoute.type, detailRoute.id);
+      else render();
     }
   } catch (e) {}
 }
@@ -1768,63 +2411,8 @@ init();
 </html>
 """
 
-SHORTCUTS_DRAWER_HTML = r"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>ChromiumOS Super Shortcuts</title>
-<link rel="icon" type="image/png" href="/store-icon.png">
-<link rel="manifest" href="/manifest.json">
-<meta name="theme-color" content="#1976D2">
-<style>
-  body { margin:0; background:#EEEEEE; color:#212121; font-family:Roboto,Arial,sans-serif; }
-  .bar { background:#1976D2; color:#fff; padding:14px 20px; display:flex; justify-content:space-between; align-items:center; box-shadow:0 2px 4px rgba(0,0,0,0.2); }
-  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(130px,1fr)); gap:12px; padding:18px; }
-  .tile { background:#fff; border-radius:2px; box-shadow:0 1px 2px rgba(0,0,0,0.16); padding:14px 10px; text-align:center; cursor:pointer; }
-  .tile:hover { box-shadow:0 3px 8px rgba(0,0,0,0.24); }
-  .tile img { width:52px; height:52px; object-fit:contain; margin-bottom:8px; }
-  .tile div { font-size:13px; font-weight:500; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .btn { background:rgba(255,255,255,0.2); color:#fff; border:none; border-radius:2px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer; text-transform:uppercase; }
-</style>
-</head>
-<body>
-  <div class="bar">
-    <b>ChromiumOS Super — Desktop Shortcuts</b>
-    <button class="btn" onclick="openStore()">Open Store</button>
-  </div>
-  <div class="grid" id="grid">Loading...</div>
-<script>
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(()=>{});
-if ('launchQueue' in window) {
-  window.launchQueue.setConsumer(() => { try { window.focus(); } catch(e) {} });
-}
-function openStore() {
-  const win = window.open('http://127.0.0.1:8765/', 'chromiumos_super_store');
-  if (win) { try { win.focus(); } catch(e) {} }
-}
-async function load() {
-  const [apps, pins] = await Promise.all([
-    fetch('http://127.0.0.1:8765/api/apps').then(r=>r.json()),
-    fetch('http://127.0.0.1:8765/api/shortcuts').then(r=>r.json())
-  ]);
-  const list = pins.length
-    ? pins.map(id=>apps.find(a=>a.id===id)).filter(Boolean)
-    : apps.filter(a=>!a.is_system).slice(0, 12);
-  document.getElementById('grid').innerHTML = list.map(a =>
-    `<div class="tile" onclick="fetch('http://127.0.0.1:8765/api/exec/${encodeURIComponent(a.id)}')">
-       <img src="http://127.0.0.1:8765/api/icon/${encodeURIComponent(a.id)}">
-       <div>${a.name.replace(/[<>&]/g,'')}</div>
-     </div>`
-  ).join('') || '<div style="padding:20px;color:#757575;">Star apps in ChromiumOS Super Store to pin them here.</div>';
-}
-load();
-</script>
-</body>
-</html>
-"""
 
-
-def build_pin_page(title, manifest_url, icon_url, accent="#689F38", subtitle="Add this app natively to your ChromeOS Shelf and App Launcher."):
+def build_pin_page(title, manifest_url, icon_url, accent="#1A73E8", subtitle="Add this app natively to your ChromeOS Shelf and App Launcher."):
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1834,13 +2422,13 @@ def build_pin_page(title, manifest_url, icon_url, accent="#689F38", subtitle="Ad
 <link rel="manifest" href="{manifest_url}">
 <meta name="theme-color" content="{accent}">
 <style>
-  body {{ margin:0; background:#EEEEEE; color:#212121; font-family:Roboto,Arial,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; }}
-  .card {{ background:#fff; padding:34px 30px; border-radius:2px; box-shadow:0 2px 10px rgba(0,0,0,0.18); text-align:center; width:380px; max-width:90vw; border-top:4px solid {accent}; }}
+  body {{ margin:0; background:#F1F3F4; color:#202124; font-family:Roboto,Arial,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100vh; }}
+  .card {{ background:#fff; padding:34px 30px; border-radius:2px; box-shadow:0 2px 10px rgba(0,0,0,0.16); text-align:center; width:380px; max-width:90vw; border-top:4px solid {accent}; }}
   img {{ width:84px; height:84px; object-fit:contain; margin-bottom:14px; }}
   h2 {{ margin:0 0 8px 0; font-weight:500; }}
-  p {{ margin:0 0 20px 0; font-size:13px; color:#616161; line-height:1.5; }}
+  p {{ margin:0 0 20px 0; font-size:13px; color:#5F6368; line-height:1.5; }}
   button {{ background:{accent}; color:#fff; border:none; border-radius:2px; padding:12px 24px; font-size:13px; font-weight:600; text-transform:uppercase; cursor:pointer; display:none; }}
-  .hint {{ font-size:12px; color:#1976D2; background:#E3F2FD; padding:10px; border-radius:2px; display:none; margin-top:14px; }}
+  .hint {{ font-size:12px; color:#1967D2; background:#E8F0FE; padding:10px; border-radius:2px; display:none; margin-top:14px; }}
 </style>
 </head>
 <body>
@@ -1879,13 +2467,13 @@ def build_launch_stub(app):
 <html><head><meta charset="utf-8"><title>Launching {app['name']}</title>
 <link rel="icon" type="image/png" href="/icon.png?app={urllib.parse.quote(app['id'])}">
 <style>
-  body {{ margin:0; background:#EEEEEE; color:#424242; font-family:Roboto,Arial,sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; text-align:center; }}
-  button {{ background:#689F38; color:#fff; border:none; border-radius:2px; padding:10px 18px; font-weight:600; cursor:pointer; margin:6px; }}
+  body {{ margin:0; background:#F1F3F4; color:#3C4043; font-family:Roboto,Arial,sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; text-align:center; }}
+  button {{ background:#1A73E8; color:#fff; border:none; border-radius:2px; padding:10px 18px; font-weight:600; cursor:pointer; margin:6px; }}
 </style></head>
 <body>
   <div>
     <h3>Launched {app['name']}</h3>
-    <p style="font-size:13px;color:#757575;">You can close this window if it stays open.</p>
+    <p style="font-size:13px;color:#5F6368;">You can close this window if it stays open.</p>
     <button onclick="window.close()">Close</button>
   </div>
 <script>setTimeout(() => window.close(), 150);</script>
@@ -1899,41 +2487,17 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def _send(self, code, content_type, body, cors=True):
+    def _send(self, code, content_type, body, cors=True, cache="no-cache"):
         if isinstance(body, str):
             body = body.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache)
         if cors:
             self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
-
-    def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
-
-    def do_POST(self):
-        parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/shortcuts":
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length)
-            try:
-                data = json.loads(raw.decode("utf-8"))
-                if isinstance(data, list):
-                    save_shortcuts([str(x) for x in data])
-                    self._send(200, "application/json", json.dumps({"ok": True}))
-                    return
-            except Exception:
-                pass
-            self._send(400, "application/json", json.dumps({"error": "Invalid JSON"}))
-            return
-        self._send(404, "text/plain", "Not Found")
 
     def do_GET(self):
         host_header = self.headers.get("Host", "")
@@ -1951,40 +2515,10 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/javascript; charset=utf-8", SW_JS)
             return
         if parsed.path == "/store-icon.svg":
-            self._send(200, "image/svg+xml", STORE_ICON_SVG)
+            self._send(200, "image/svg+xml", STORE_ICON_SVG, cache="public, max-age=86400")
             return
         if parsed.path == "/store-icon.png":
-            self._send(200, "image/png", get_store_icon_png())
-            return
-
-        # PORT 18000: DESKTOP SHORTCUTS DRAWER PWA
-        if req_port == SHORTCUTS_PORT:
-            if parsed.path == "/manifest.json":
-                manifest = {
-                    "id": "/shortcuts",
-                    "name": "ChromiumOS Super Shortcuts",
-                    "short_name": "Super Shortcuts",
-                    "start_url": "/",
-                    "scope": "/",
-                    "display": "standalone",
-                    "launch_handler": {"client_mode": ["focus-existing", "navigate-existing", "auto"]},
-                    "theme_color": "#1976D2",
-                    "background_color": "#EEEEEE",
-                    "icons": [{"src": "/store-icon.png", "sizes": "192x192", "type": "image/png"}],
-                }
-                self._send(200, "application/manifest+json", json.dumps(manifest))
-                return
-            if parsed.path == "/pin":
-                html = build_pin_page(
-                    "Desktop Shortcuts",
-                    "/manifest.json",
-                    "/store-icon.png",
-                    accent="#1976D2",
-                    subtitle="Pin a single quick-launch drawer to your ChromeOS Shelf for all your starred Debian apps.",
-                )
-                self._send(200, "text/html; charset=utf-8", html)
-                return
-            self._send(200, "text/html; charset=utf-8", SHORTCUTS_DRAWER_HTML)
+            self._send(200, "image/png", get_store_icon_png(), cache="public, max-age=86400")
             return
 
         # PORTS 18001..18999: PER-APP SHELF PWA BRIDGE
@@ -2000,7 +2534,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             q_id = urllib.parse.quote(app["id"])
             if parsed.path == "/icon.png":
                 png_bytes, mime = get_app_icon_bytes(app, force_png=True)
-                self._send(200, mime, png_bytes)
+                self._send(200, mime, png_bytes, cache="public, max-age=3600")
                 return
             if parsed.path == "/manifest.json":
                 manifest = {
@@ -2011,8 +2545,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                     "scope": "/",
                     "display": "standalone",
                     "launch_handler": {"client_mode": ["focus-existing", "navigate-existing", "auto"]},
-                    "theme_color": "#689F38",
-                    "background_color": "#EEEEEE",
+                    "theme_color": "#1A73E8",
+                    "background_color": "#F1F3F4",
                     "icons": [{"src": f"/icon.png?app={q_id}", "sizes": "192x192", "type": "image/png"}],
                 }
                 self._send(200, "application/manifest+json", json.dumps(manifest))
@@ -2028,7 +2562,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(404, "text/plain", "Not Found")
             return
 
-        # PORT 8765: MAIN CHROMIUMOS SUPER STORE
+        # PORT 8765: CHROMIUMOS SUPER STORE
         if parsed.path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", STORE_HTML)
             return
@@ -2042,8 +2576,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "scope": "/",
                 "display": "standalone",
                 "launch_handler": {"client_mode": ["focus-existing", "navigate-existing", "auto"]},
-                "theme_color": "#689F38",
-                "background_color": "#EEEEEE",
+                "theme_color": "#1A73E8",
+                "background_color": "#F1F3F4",
                 "icons": [{"src": "/store-icon.png", "sizes": "192x192", "type": "image/png"}],
             }
             self._send(200, "application/manifest+json", json.dumps(manifest))
@@ -2051,10 +2585,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path == "/api/apps":
             self._send(200, "application/json", json.dumps(get_installed_apps(force=True)))
-            return
-
-        if parsed.path == "/api/shortcuts":
-            self._send(200, "application/json", json.dumps(load_shortcuts()))
             return
 
         if parsed.path == "/api/featured":
@@ -2081,7 +2611,24 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             app_id = urllib.parse.unquote(parsed.path[len("/api/icon/"):])
             app = get_app_by_id(app_id)
             raw, mime = get_app_icon_bytes(app, force_png=False)
-            self._send(200, mime, raw)
+            self._send(200, mime, raw, cache="public, max-age=3600")
+            return
+
+        if parsed.path.startswith("/api/pkg-icon/"):
+            pkg_name = urllib.parse.unquote(parsed.path[len("/api/pkg-icon/"):])
+            raw, mime = get_pkg_icon_bytes(pkg_name)
+            self._send(200, mime, raw, cache="public, max-age=3600")
+            return
+
+        if parsed.path == "/api/details":
+            pkg_name = qs.get("pkg", [""])[0]
+            app_id = qs.get("app_id", [""])[0]
+            self._send(200, "application/json", json.dumps(get_package_details(pkg_name, app_id)))
+            return
+
+        if parsed.path.startswith("/api/screenshots/"):
+            pkg_name = urllib.parse.unquote(parsed.path[len("/api/screenshots/"):])
+            self._send(200, "application/json", json.dumps(get_pkg_screenshots(pkg_name)))
             return
 
         if parsed.path.startswith("/api/exec/"):
@@ -2100,13 +2647,24 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self._send(200, "application/json", "[]")
                 return
             try:
+                apps = get_installed_apps()
                 res = subprocess.run(["apt-cache", "search", "--", q], capture_output=True, text=True, timeout=10)
                 results = []
                 for line in res.stdout.splitlines()[:40]:
                     if " - " in line:
                         name, desc = line.split(" - ", 1)
                         n = name.strip()
-                        results.append({"name": n, "desc": desc.strip(), "installed": shutil.which(n) is not None, "installed_id": None})
+                        nl = n.lower()
+                        match = next((a for a in apps if a["id"].lower() == nl or os.path.basename(a["binary"]).lower() == nl), None)
+                        cur = CURATED_BY_NAME.get(nl)
+                        results.append({
+                            "name": n,
+                            "title": cur["title"] if cur else n,
+                            "cat": cur["cat"] if cur else "Debian Package",
+                            "desc": desc.strip(),
+                            "installed": (match is not None) or (shutil.which(n) is not None),
+                            "installed_id": match["id"] if match else None,
+                        })
                 self._send(200, "application/json", json.dumps(results))
             except Exception:
                 self._send(500, "application/json", "[]")
@@ -2142,7 +2700,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 pass
             host_ver = "unknown"
-            for vf in ("/proc/1/root/etc/superos-version", "/etc/superos-version"):
+            for vf in ("/etc/superos-version", "/proc/1/root/etc/superos-version"):
                 if os.path.isfile(vf):
                     try:
                         host_ver = open(vf).read().strip()
