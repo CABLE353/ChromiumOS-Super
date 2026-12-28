@@ -767,6 +767,243 @@ def queue_apt_task(task_name, pkg, steps, update_if_stale=False):
         install_progress["queued"] = [q["pkg"] for q in apt_queue]
         return True
 
+# ==============================================================================
+# HOST OTA UPDATE ENGINE (INVOKES HOST /usr/bin/update-superos WITH LIVE PROGRESS)
+# ==============================================================================
+GITHUB_REPO = "CABLE353/ChromiumOS-Super"
+ota_lock = threading.Lock()
+_ota_check_cache = {"ts": 0.0, "data": None}
+ota_state = {
+    "running": False,
+    "done": True,
+    "status": "idle",        # idle | running | ok | uptodate | error
+    "stage": 0,              # 0..5 matching [1/5]..[5/5]
+    "stage_label": "Ready",
+    "pct": 0.0,
+    "target_ver": "",
+    "reboot_required": False,
+    "logs": [],
+}
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CURL_PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_CURL_BAR_RE = re.compile(r"^[#O=\-.\s]*\d+(?:\.\d+)?%$")
+
+
+def _get_host_version():
+    for vf in ("/etc/superos-version", "/proc/1/root/etc/superos-version"):
+        if os.path.isfile(vf):
+            try:
+                v = open(vf, "r", encoding="utf-8", errors="ignore").read().strip()
+                if v:
+                    return v
+            except Exception:
+                pass
+    return "unknown"
+
+
+def _ver_tuple(v):
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", (v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def check_ota_release(force=False):
+    now = time.monotonic()
+    with ota_lock:
+        if not force and _ota_check_cache["data"] and (now - _ota_check_cache["ts"]) < 60.0:
+            return dict(_ota_check_cache["data"])
+
+    installed = _get_host_version()
+    out = {
+        "installed": installed,
+        "latest": "",
+        "update_available": False,
+        "asset_size": 0,
+        "published_at": "",
+        "notes": "",
+        "release_url": f"https://github.com/{GITHUB_REPO}/releases/latest",
+        "error": "",
+    }
+    try:
+        req = urllib.request.Request(
+            f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+            headers={
+                "Accept": "application/vnd.github+json",
+                "User-Agent": USER_AGENT,
+                "Cache-Control": "no-cache",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+        latest = str(data.get("tag_name") or "").strip()
+        out["latest"] = latest
+        out["published_at"] = str(data.get("published_at") or "")
+        out["release_url"] = str(data.get("html_url") or out["release_url"])
+        notes = str(data.get("body") or "").strip()
+        out["notes"] = notes[:600] + ("…" if len(notes) > 600 else "")
+
+        for asset in data.get("assets") or []:
+            if asset.get("name") == "superos-host-update.tar.gz":
+                out["asset_size"] = int(asset.get("size") or 0)
+                break
+
+        t_inst = _ver_tuple(installed)
+        t_lat = _ver_tuple(latest)
+        if t_inst and t_lat:
+            out["update_available"] = t_lat > t_inst
+        elif latest:
+            out["update_available"] = (installed != latest)
+    except Exception as e:
+        out["error"] = str(e)
+
+    with ota_lock:
+        _ota_check_cache["ts"] = now
+        _ota_check_cache["data"] = dict(out)
+    return out
+
+
+def _ota_log(line, replace_bar=False):
+    with ota_lock:
+        if replace_bar and ota_state["logs"] and ota_state["logs"][-1].startswith("    Downloading:"):
+            ota_state["logs"][-1] = line
+        else:
+            ota_state["logs"].append(line)
+            if len(ota_state["logs"]) > 60:
+                ota_state["logs"] = ota_state["logs"][-60:]
+
+
+def _run_ota_worker(force=False):
+    cmd = ["sudo", "chroot", "/proc/1/root", "/usr/bin/update-superos"]
+    if force:
+        cmd.append("--force")
+
+    rc = 1
+    saw_uptodate = False
+    proc = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+        fd = proc.stdout.fileno()
+        pending = ""
+
+        def handle_line(raw_line):
+            nonlocal saw_uptodate
+            seg = _ANSI_RE.sub("", raw_line).strip()
+            if not seg:
+                return
+
+            with ota_lock:
+                st = ota_state["stage"]
+
+            if _CURL_BAR_RE.match(seg):
+                m = _CURL_PCT_RE.search(seg)
+                if m:
+                    val = min(100.0, max(0.0, float(m.group(1))))
+                    with ota_lock:
+                        if ota_state["stage"] <= 2:
+                            ota_state["stage"] = 2
+                            ota_state["stage_label"] = f"Downloading payload ({val:.0f}%)"
+                            ota_state["pct"] = max(ota_state["pct"], 15.0 + val * 0.50)
+                    _ota_log(f"    Downloading: {val:.1f}%", replace_bar=True)
+                return
+
+            _ota_log(seg)
+            if seg.startswith("[1/5]"):
+                with ota_lock:
+                    ota_state.update(stage=1, stage_label="Checking GitHub Releases…", pct=max(ota_state["pct"], 8.0))
+            elif seg.startswith("Latest") and ":" in seg:
+                ver = seg.split(":", 1)[1].strip()
+                if ver:
+                    with ota_lock:
+                        ota_state["target_ver"] = ver
+            elif "Already up to date" in seg:
+                saw_uptodate = True
+            elif seg.startswith("[2/5]"):
+                with ota_lock:
+                    ota_state.update(stage=2, stage_label="Downloading host update payload…", pct=max(ota_state["pct"], 15.0))
+            elif "SHA-256" in seg and "OK" in seg:
+                with ota_lock:
+                    ota_state.update(stage_label="SHA-256 verified", pct=max(ota_state["pct"], 68.0))
+            elif seg.startswith("[3/5]"):
+                with ota_lock:
+                    ota_state.update(stage=3, stage_label="Running pre-flight syntax & logical checks…", pct=max(ota_state["pct"], 72.0))
+            elif "Validation: PASSED" in seg:
+                with ota_lock:
+                    ota_state.update(stage_label="Pre-flight validation passed", pct=max(ota_state["pct"], 84.0))
+            elif seg.startswith("[4/5]"):
+                with ota_lock:
+                    ota_state.update(stage=4, stage_label="Applying host files atomically…", pct=max(ota_state["pct"], 86.0))
+            elif seg.startswith("[5/5]"):
+                with ota_lock:
+                    ota_state.update(stage=5, stage_label="Syncing & remounting root read-only…", pct=max(ota_state["pct"], 95.0))
+
+        while True:
+            chunk = os.read(fd, 512)
+            if not chunk:
+                break
+            pending += chunk.decode("utf-8", errors="replace")
+            parts = re.split(r"[\r\n]+", pending)
+            pending = parts.pop()
+            for p in parts:
+                handle_line(p)
+        if pending.strip():
+            handle_line(pending)
+
+        rc = proc.wait()
+    except Exception as e:
+        _ota_log(f"ERROR: {e}")
+        rc = 1
+    finally:
+        if proc and proc.stdout:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    with ota_lock:
+        _ota_check_cache["ts"] = 0.0
+        ota_state["running"] = False
+        ota_state["done"] = True
+        if rc == 0:
+            ota_state["stage"] = 5
+            ota_state["pct"] = 100.0
+            if saw_uptodate:
+                ota_state["status"] = "uptodate"
+                ota_state["stage_label"] = "Already up to date"
+                ota_state["reboot_required"] = False
+            else:
+                ota_state["status"] = "ok"
+                ota_state["stage_label"] = "Update complete — reboot to reload Upstart services"
+                ota_state["reboot_required"] = True
+        else:
+            ota_state["status"] = "error"
+            ota_state["stage_label"] = f"Update failed (exit code {rc}) — check logs"
+
+
+def start_ota_update(force=False):
+    with ota_lock:
+        if ota_state["running"]:
+            return False
+        ota_state.update({
+            "running": True,
+            "done": False,
+            "status": "running",
+            "stage": 1,
+            "stage_label": "Starting host updater…",
+            "pct": 5.0,
+            "target_ver": "",
+            "reboot_required": False,
+            "logs": [f"==> sudo chroot /proc/1/root /usr/bin/update-superos{' --force' if force else ''}"],
+        })
+    threading.Thread(target=_run_ota_worker, args=(force,), daemon=True).start()
+    return True
+
 
 # ==============================================================================
 # DESKTOP APP REGISTRY, PACKAGE METADATA & DEBOUNCED LAUNCHER
