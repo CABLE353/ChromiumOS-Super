@@ -392,6 +392,7 @@ fi
 
 echo "$TARGET_VER" > "$VERSION_FILE"
 chmod 0644 "$VERSION_FILE"
+[ -d "$CHROOT/etc" ] && cp -f "$VERSION_FILE" "$CHROOT/etc/superos-version" && chmod 0644 "$CHROOT/etc/superos-version" || true
 
 echo "[4/4] Syncing and remounting ChromeOS root read-only..."
 sync
