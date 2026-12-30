@@ -1,0 +1,177 @@
+name: Build Turnkey Unlocker ISO
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+    paths:
+      - 'VERSION'
+      - 'superos-unlocker.sh'
+      - 'assets/**'
+      - '.github/workflows/iso-build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-iso:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read VERSION
+        id: ver
+        run: |
+          TAG="$(tr -d '\r\n ' < VERSION)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Building turnkey ISO for ${TAG}"
+
+      - name: Install ISO build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debootstrap \
+            squashfs-tools \
+            xorriso \
+            grub-pc-bin \
+            grub-efi-amd64-bin \
+            mtools \
+            dosfstools
+
+      - name: Build Debian Live rootfs
+        run: |
+          set -euo pipefail
+          WORK="/tmp/superos-iso-build"
+          CHROOT="$WORK/chroot"
+          sudo rm -rf "$WORK"
+          mkdir -p "$CHROOT"
+
+          sudo debootstrap --arch=amd64 --variant=minbase bookworm "$CHROOT" http://deb.debian.org/debian
+
+          sudo mount --bind /dev "$CHROOT/dev"
+          sudo mount --bind /dev/pts "$CHROOT/dev/pts"
+          sudo mount -t proc proc "$CHROOT/proc"
+          sudo mount -t sysfs sysfs "$CHROOT/sys"
+
+          sudo chroot "$CHROOT" /bin/bash -e << 'EOF_CHROOT'
+          export DEBIAN_FRONTEND=noninteractive
+          echo "superos-live" > /etc/hostname
+
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            linux-image-amd64 \
+            live-boot \
+            systemd-sysv \
+            udev \
+            kmod \
+            cgpt \
+            vboot-kernel-utils \
+            parted \
+            gdisk \
+            e2fsprogs \
+            dosfstools \
+            util-linux \
+            curl \
+            ca-certificates \
+            tar \
+            gzip \
+            xz-utils \
+            bash \
+            coreutils \
+            grep \
+            sed \
+            gawk \
+            procps \
+            less \
+            nano \
+            iproute2 \
+            iputils-ping \
+            dhcpcd5 \
+            wpasupplicant \
+            iw
+
+          # Auto-login root on tty1
+          mkdir -p /etc/systemd/system/getty@tty1.service.d
+          cat << 'EOF_GETTY' > /etc/systemd/system/getty@tty1.service.d/autologin.conf
+          [Service]
+          ExecStart=
+          ExecStart=-/sbin/agetty --autologin root --noclear %I $TERM
+          EOF_GETTY
+
+          # Clean apt cache to keep ISO small
+          apt-get clean
+          rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+          EOF_CHROOT
+
+          # Bake ChromiumOS Super installer & assets into /opt/chromiumos-super
+          sudo mkdir -p "$CHROOT/opt/chromiumos-super"
+          sudo cp -a superos-unlocker.sh VERSION assets "$CHROOT/opt/chromiumos-super/"
+          sudo chmod +x "$CHROOT/opt/chromiumos-super/superos-unlocker.sh"
+
+          # Auto-launch installer on tty1, drop to shell on exit
+          sudo tee "$CHROOT/root/.bash_profile" > /dev/null << 'EOF_PROFILE'
+          if [ "$(tty 2>/dev/null)" = "/dev/tty1" ] && [ -z "${SUPEROS_LAUNCHED:-}" ]; then
+              export SUPEROS_LAUNCHED=1
+              clear
+              echo "============================================================"
+              echo "  ChromiumOS Super Turnkey Unlocker ($(cat /opt/chromiumos-super/VERSION 2>/dev/null || echo live))"
+              echo "============================================================"
+              echo ""
+              cd /opt/chromiumos-super
+              bash /opt/chromiumos-super/superos-unlocker.sh || true
+              echo ""
+              echo "[*] Installer exited. You are now in a root shell."
+              echo "    Re-run anytime with: /opt/chromiumos-super/superos-unlocker.sh"
+          fi
+          EOF_PROFILE
+
+          # Unmount virtual filesystems cleanly
+          sudo umount -lf "$CHROOT/dev/pts" "$CHROOT/dev" "$CHROOT/proc" "$CHROOT/sys"
+
+      - name: Pack hybrid UEFI + BIOS ISO
+        run: |
+          set -euo pipefail
+          WORK="/tmp/superos-iso-build"
+          CHROOT="$WORK/chroot"
+          ISO_DIR="$WORK/iso"
+          mkdir -p "$ISO_DIR/live" "$ISO_DIR/boot/grub"
+
+          # Copy kernel & initrd
+          sudo cp "$CHROOT"/boot/vmlinuz-* "$ISO_DIR/live/vmlinuz"
+          sudo cp "$CHROOT"/boot/initrd.img-* "$ISO_DIR/live/initrd"
+
+          # Squash rootfs (gzip is fast in CI and universally supported by live-boot)
+          sudo mksquashfs "$CHROOT" "$ISO_DIR/live/filesystem.squashfs" \
+            -comp gzip -e boot
+
+          # GRUB config for both UEFI and Legacy BIOS (Ctrl+L RW_LEGACY)
+          cat << 'EOF_GRUB' > "$ISO_DIR/boot/grub/grub.cfg"
+          set timeout=3
+          set default=0
+
+          menuentry "ChromiumOS Super Unlocker (Auto-Start)" {
+              linux /live/vmlinuz boot=live components
+              initrd /live/initrd
+          }
+
+          menuentry "ChromiumOS Super Unlocker (Safe Graphics / nomodeset)" {
+              linux /live/vmlinuz boot=live components nomodeset
+              initrd /live/initrd
+          }
+          EOF_GRUB
+
+          grub-mkrescue -o superos-unlocker.iso "$ISO_DIR"
+          sha256sum superos-unlocker.iso > superos-unlocker.iso.sha256
+          ls -lh superos-unlocker.iso superos-unlocker.iso.sha256
+
+      - name: Upload ISO to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "ChromiumOS Super $TAG" --notes "Automated release build for $TAG."
+          fi
+          gh release upload "$TAG" superos-unlocker.iso superos-unlocker.iso.sha256 --clobber
