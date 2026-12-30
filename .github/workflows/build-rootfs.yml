@@ -1,0 +1,56 @@
+name: Build SuperOS Debian Rootfs
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'debian-tools/**'
+      - '.github/workflows/build-rootfs.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-rootfs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install debootstrap
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y debootstrap pigz
+
+      - name: Build Debian rootfs
+        run: |
+          mkdir -p rootfs
+          sudo debootstrap --arch=amd64 --variant=minbase \
+            --include=sudo,curl,ca-certificates,dbus,python3,locales,nano,bash-completion,iputils-ping,net-tools \
+            bookworm rootfs http://deb.debian.org/debian/
+
+          # Optional: bake in debian-tools if your repo has them
+          if [ -d debian-tools ]; then
+            sudo mkdir -p rootfs/usr/local/bin
+            sudo cp -a debian-tools/* rootfs/usr/local/bin/
+            sudo chmod +x rootfs/usr/local/bin/* || true
+          fi
+
+          # Clean apt cache to keep tarball small
+          sudo rm -rf rootfs/var/lib/apt/lists/* rootfs/var/cache/apt/archives/*.deb
+
+      - name: Package superos-rootfs.tar.gz
+        run: |
+          sudo tar --numeric-owner -C rootfs -cf - . | pigz -9 > superos-rootfs.tar.gz
+          sha256sum superos-rootfs.tar.gz > superos-rootfs.tar.gz.sha256
+
+      - name: Publish to rootfs-latest release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rootfs-latest
+          name: SuperOS Debian Rootfs (Latest)
+          body: Automated Debian rootfs build for `superos-install`.
+          make_latest: false
+          files: |
+            superos-rootfs.tar.gz
+            superos-rootfs.tar.gz.sha256
