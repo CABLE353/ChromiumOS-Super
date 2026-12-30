@@ -505,7 +505,7 @@ cat << 'EOF_INSTALL' > "$MNT_ROOT/usr/bin/install-superos"
 set -euo pipefail
 
 GITHUB_REPO="__GITHUB_REPO__"
-DEFAULT_URL="https://github.com/${GITHUB_REPO}/releases/latest/download/superos-rootfs.tar.gz"
+DEFAULT_URL="https://github.com/${GITHUB_REPO}/releases/download/rootfs-latest/superos-rootfs.tar.gz"
 TARGET_DIR="/usr/local/super_os"
 UPGRADE_DIR="/usr/local/super_os.new"
 STAGING_DIR="/usr/local/.super_os_staging"
