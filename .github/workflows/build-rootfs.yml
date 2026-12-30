@@ -24,24 +24,22 @@ jobs:
 
       - name: Build Debian rootfs
         run: |
-          mkdir -p rootfs
+          mkdir -p super_os
           sudo debootstrap --arch=amd64 --variant=minbase \
             --include=sudo,curl,ca-certificates,dbus,python3,locales,nano,bash-completion,iputils-ping,net-tools \
-            bookworm rootfs http://deb.debian.org/debian/
+            bookworm super_os http://deb.debian.org/debian/
 
-          # Optional: bake in debian-tools if your repo has them
           if [ -d debian-tools ]; then
-            sudo mkdir -p rootfs/usr/local/bin
-            sudo cp -a debian-tools/* rootfs/usr/local/bin/
-            sudo chmod +x rootfs/usr/local/bin/* || true
+            sudo mkdir -p super_os/usr/local/bin
+            sudo cp -a debian-tools/* super_os/usr/local/bin/
+            sudo chmod +x super_os/usr/local/bin/* || true
           fi
 
-          # Clean apt cache to keep tarball small
-          sudo rm -rf rootfs/var/lib/apt/lists/* rootfs/var/cache/apt/archives/*.deb
+          sudo rm -rf super_os/var/lib/apt/lists/* super_os/var/cache/apt/archives/*.deb
 
       - name: Package superos-rootfs.tar.gz
         run: |
-          sudo tar --numeric-owner -C rootfs -cf - . | pigz -9 > superos-rootfs.tar.gz
+          sudo tar --numeric-owner -cf - super_os | pigz -9 > superos-rootfs.tar.gz
           sha256sum superos-rootfs.tar.gz > superos-rootfs.tar.gz.sha256
 
       - name: Publish to rootfs-latest release
