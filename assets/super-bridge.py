@@ -171,6 +171,7 @@ def list_repositories():
                 pass
     return {"apt": apt_repos, "flatpak": flatpak_remotes, "flatpak_installed": shutil.which("flatpak") is not None}
 
+
 STORE_NAME = "ChromiumOS Super Store"
 USER_AGENT = "ChromiumOS-Super-Store/0.2.8.2"
 
@@ -866,6 +867,14 @@ def apt_worker():
                 rc = _run_step(cmd, s0, s1)
                 if rc != 0:
                     break
+            if rc == 0 and item.get("post_relocate"):
+                pkg_r, tgt_r, dirs_r = item["post_relocate"]
+                db = _load_relocated_db()
+                if tgt_r == "sd" and dirs_r:
+                    db[pkg_r] = dirs_r
+                elif tgt_r == "main":
+                    db.pop(pkg_r, None)
+                _save_relocated_db(db)
         except Exception as e:
             _append_log(f"ERROR: {e}")
             rc = 1
@@ -881,7 +890,7 @@ def apt_worker():
 threading.Thread(target=apt_worker, daemon=True).start()
 
 
-def queue_apt_task(task_name, pkg, steps, update_if_stale=False):
+def queue_apt_task(task_name, pkg, steps, update_if_stale=False, post_relocate=None):
     with apt_lock:
         if (not install_progress["done"] and install_progress.get("pkg") == pkg) or any(q["pkg"] == pkg for q in apt_queue):
             return False
@@ -890,6 +899,7 @@ def queue_apt_task(task_name, pkg, steps, update_if_stale=False):
             "pkg": pkg,
             "steps": steps,
             "update_if_stale": update_if_stale,
+            "post_relocate": post_relocate,
         })
         install_progress["queued"] = [q["pkg"] for q in apt_queue]
         return True
@@ -1296,6 +1306,7 @@ def get_installed_apps(force=False):
         "/usr/share/applications/*.desktop",
         "/usr/local/share/applications/*.desktop",
         "/var/lib/flatpak/exports/share/applications/*.desktop",
+        "/home/chronos/.local/share/flatpak/exports/share/applications/*.desktop",
         "/home/chronos/.local/share/applications/*.desktop",
     ]
     by_id = {}
@@ -1429,6 +1440,9 @@ def get_package_details(pkg_name="", app_id=""):
         "port": app["port"] if app else None,
         "exec_cmd": ("super " + " ".join(app["exec_tokens"])) if app else "",
         "icon_url": f"/api/icon/{urllib.parse.quote(app['id'])}" if app else f"/api/pkg-icon/{urllib.parse.quote(resolved_pkg)}",
+        "storage_location": get_app_storage_location(resolved_pkg, app["desktop_file"] if app else ""),
+        "is_flatpak": bool(app and "flatpak" in app.get("desktop_file", "")),
+        "flathub_id": cur.get("flathub_id", "") if cur else "",
     }
 
 
@@ -1473,7 +1487,8 @@ def launch_application(app):
     except Exception as e:
         print(f"Launch error for {app['name']}: {e}", flush=True)
         return False
-        
+
+
 # ==============================================================================
 # HTML TEMPLATES (CLASSIC PLAY LAYOUT IN CHROMIUM WEBSITE BLUE PALETTE)
 # ==============================================================================
@@ -1510,7 +1525,7 @@ STORE_HTML = r"""<!DOCTYPE html>
     --muted: #5F6368;
     --divider: #DADCE0;
   }
-- { box-sizing: border-box; }
+  * { box-sizing: border-box; }
   body {
     margin: 0;
     background: var(--canvas);
@@ -1832,6 +1847,9 @@ STORE_HTML = r"""<!DOCTYPE html>
     <div class="rail-item" id="nav-updates" onclick="switchView('updates')">
       <span>My Apps &amp; Updates</span><span class="rail-badge" id="badge-updates" style="display:none;background:#1557B0;">0</span>
     </div>
+    <div class="rail-item" id="nav-repos" onclick="switchView('repos')">
+      <span>Repositories</span>
+    </div>
     <div class="rail-footer">
       <b>ChromiumOS Super</b><br>
       Host: <span id="host-ver">...</span><br>
@@ -1878,6 +1896,7 @@ const HERO_CANDIDATES = [
 let allApps = [];
 let featured = [];
 let upgradable = [];
+let storageInfo = { has_sd: false, main: { free_fmt: '?' }, sd: null, flatpak_installed: false };
 let appsLoadError = "";
 let featuredLoadError = "";
 let hostVersion = "unknown";
@@ -2021,10 +2040,17 @@ function goBackFromDetail() {
 
 async function init() {
   refreshOta(true);
-  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
+  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(), refreshStorage()]);
   detailRoute = parseHash();
   if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
   else render();
+}
+
+async function refreshStorage() {
+  try {
+    const res = await fetch('/api/storage', { cache: 'no-store' });
+    if (res.ok) storageInfo = await res.json();
+  } catch (e) {}
 }
 
 async function refreshApps() {
@@ -2107,7 +2133,7 @@ function switchView(view, cat) {
 function onSearchInput() {
   const q = document.getElementById('search-input').value.trim();
   if (!q) searchResults = null;
-  if (!detailRoute && currentView !== 'updates') render();
+  if (!detailRoute && currentView !== 'updates' && currentView !== 'repos') render();
 }
 
 function onSearchKey(e) { if (e.key === 'Enter') triggerSearch(); }
@@ -2202,7 +2228,7 @@ function render() {
               <h1 class="hero-title" onclick="openPkgPage('${esc(s.pkg)}')">${esc(s.title)}</h1>
               <p class="hero-desc">${esc(s.desc)}</p>
               <div style="display:flex;gap:10px;">
-                <button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(s.pkg)}')">Install</button>
+                <button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(s.pkg)}', storageInfo.has_sd ? 'sd' : 'main')">Install</button>
                 <button class="btn btn-outline" style="padding:10px 18px;" onclick="openPkgPage('${esc(s.pkg)}')">View Page</button>
               </div>
             </div>
@@ -2295,6 +2321,48 @@ function render() {
       <div class="panel" id="ota-panel"></div>
     `;
     syncOtaPanel();
+  } else if (currentView === 'repos') {
+    renderSubbar([], false);
+    content.innerHTML = '<div class="empty">Loading repositories...</div>';
+    fetch('/api/repos', { cache: 'no-store' }).then(r => r.json()).then(data => {
+      if (currentView !== 'repos' || detailRoute) return;
+      content.innerHTML = `
+        <div class="panel">
+          <h2 style="margin:0 0 10px 0;font-weight:500;">APT Repositories</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+            <input id="apt-name" placeholder="Name (e.g. myrepo)" style="padding:8px;border:1px solid #DADCE0;width:150px;">
+            <input id="apt-line" placeholder="deb https://example.com/debian bookworm main" style="padding:8px;border:1px solid #DADCE0;flex:1;min-width:260px;">
+            <input id="apt-key" placeholder="Optional GPG Key URL (.gpg/.asc)" style="padding:8px;border:1px solid #DADCE0;width:240px;">
+            <button class="btn btn-play" onclick="addAptRepo()">Add APT Repo</button>
+          </div>
+          ${(data.apt || []).map(r => `
+            <div class="pkg-row">
+              <div style="min-width:0;padding-right:12px;">
+                <b>${esc(r.file)}</b>
+                <div style="font-size:11px;color:#5F6368;font-family:monospace;word-break:break-all;">${esc(r.preview)}</div>
+              </div>
+              ${r.removable ? `<button class="btn btn-danger" onclick="removeAptRepo('${esc(r.file)}')">Remove</button>` : '<span style="font-size:11px;color:#5F6368;">Core</span>'}
+            </div>
+          `).join('')}
+        </div>
+        <div class="panel">
+          <h2 style="margin:0 0 10px 0;font-weight:500;">Flatpak Remotes</h2>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+            <input id="fp-name" placeholder="Name (e.g. flathub)" style="padding:8px;border:1px solid #DADCE0;width:160px;">
+            <input id="fp-url" placeholder="https://dl.flathub.org/repo/flathub.flatpakrepo" style="padding:8px;border:1px solid #DADCE0;flex:1;min-width:280px;">
+            <button class="btn btn-play" onclick="addFlatpakRemote()">Add Remote</button>
+          </div>
+          ${(data.flatpak || []).length ? data.flatpak.map(r => `
+            <div class="pkg-row">
+              <div><b>${esc(r.name)}</b> <span class="sp-pill">${esc(r.scope)}</span><div style="font-size:11px;color:#5F6368;">${esc(r.url)}</div></div>
+              <button class="btn btn-danger" onclick="removeFlatpakRemote('${esc(r.name)}','${esc(r.flag)}')">Remove</button>
+            </div>
+          `).join('') : '<div style="font-size:13px;color:#5F6368;">No Flatpak remotes configured yet.</div>'}
+        </div>
+      `;
+    }).catch(() => {
+      content.innerHTML = '<div class="empty">Failed to load repositories.</div>';
+    });
   }
 }
 
@@ -2340,7 +2408,7 @@ function storeTile(pkg) {
   const btnHtml = pkg.installed_id
     ? `<button class="btn btn-play btn-flex" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
     : (pkg.installed ? `<button class="btn btn-flat btn-flex" onclick="${clickFn}">Installed</button>`
-                     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+                     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}', storageInfo.has_sd ? 'sd' : 'main')">Install</button>`);
   return `
     <div class="card">
       <div class="card-click" onclick="${clickFn}">
@@ -2360,7 +2428,7 @@ function storeListRow(pkg) {
   const btnHtml = pkg.installed_id
     ? `<button class="btn btn-play" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
     : (pkg.installed ? `<button class="btn btn-flat" onclick="${clickFn}">Installed</button>`
-                     : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+                     : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}', storageInfo.has_sd ? 'sd' : 'main')">Install</button>`);
   return `
     <div class="list-row">
       <div class="row-click" onclick="${clickFn}">
@@ -2395,14 +2463,28 @@ async function openStorePage(type, id) {
   const similar = (d.installed ? allApps.filter(a => !a.is_system && a.id !== d.app_id && a.category === d.category)
                                : uninstalledFeatured().filter(f => f.name !== d.package && f.cat === d.category)).slice(0, 4);
 
+  const moveTarget = d.storage_location === 'sd' ? 'main' : 'sd';
+  const moveLabel = moveTarget === 'sd' ? 'Move to SD Card' : 'Move to Main';
+  const moveBtn = (storageInfo.has_sd && !d.is_flatpak)
+    ? `<button class="btn btn-flat" onclick="moveApp('${esc(d.app_id)}', '${moveTarget}')">${moveLabel}</button>` : '';
+
+  const targetSelect = storageInfo.has_sd ? `
+    <select id="install-target" class="btn btn-flat" style="text-transform:none;">
+      <option value="sd">Install to: SD Card (${esc(storageInfo.sd.free_fmt)} free)</option>
+      <option value="main">Install to: Main (${esc(storageInfo.main.free_fmt)} free)</option>
+    </select>` : '';
+
   const actionBtns = d.installed
     ? `<button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
        <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
+       ${moveBtn}
        <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>`
-    : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}')">Install</button>`;
+    : `${targetSelect}
+       <button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}', document.getElementById('install-target')?.value || 'main')">Install</button>`;
 
   const infoItems = [];
   if (d.package) infoItems.push(`<li>Package: <code>${esc(d.package)}</code> (${esc(d.arch)})</li>`);
+  if (d.installed) infoItems.push(`<li>Storage: <b>${d.storage_location === 'sd' ? 'SD Card / Secondary' : 'Main Storage (eMMC)'}</b></li>`);
   if (d.installed_size && d.installed_size !== '—') infoItems.push(`<li>Installed size: ${esc(d.installed_size)}</li>`);
   if (d.exec_cmd) infoItems.push(`<li>Launch command: <code>${esc(d.exec_cmd)}</code></li>`);
   if (d.homepage) infoItems.push(`<li>Homepage: <a href="${esc(d.homepage)}" target="_blank" style="color:#1967D2;">${esc(d.homepage)}</a></li>`);
@@ -2429,6 +2511,7 @@ async function openStorePage(type, id) {
           <div class="sp-pub">${esc(d.publisher)}</div>
           <div class="sp-badge-line">
             <span class="sp-pill">${d.installed ? 'INSTALLED' : 'APT'}</span>
+            ${d.installed ? `<span class="sp-pill">${d.storage_location === 'sd' ? 'SD CARD' : 'MAIN'}</span>` : ''}
             <span>${esc(d.category)}</span>
             ${d.section ? `<span>&bull; ${esc(d.section)}</span>` : ''}
           </div>
@@ -2485,7 +2568,59 @@ async function openStorePage(type, id) {
 function openLightbox(url) { document.getElementById('lightbox-img').src = url; document.getElementById('lightbox').classList.add('open'); }
 function launchApp(appId) { fetch('/api/exec/' + encodeURIComponent(appId)); }
 function pinApp(port, appId) { window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), 'superos_pin_' + port); }
-async function installPkg(pkg) { await fetch('/api/install/' + encodeURIComponent(pkg)); pollProgress(); }
+
+async function installPkg(pkg, target='main') {
+  await fetch('/api/install/' + encodeURIComponent(pkg) + '?target=' + encodeURIComponent(target));
+  pollProgress();
+}
+
+async function moveApp(appId, target) {
+  const res = await fetch('/api/move/' + encodeURIComponent(appId), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target })
+  });
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    alert(j.error || 'Move failed');
+    return;
+  }
+  pollProgress();
+}
+
+async function addAptRepo() {
+  const body = {
+    name: document.getElementById('apt-name').value,
+    line: document.getElementById('apt-line').value,
+    key_url: document.getElementById('apt-key').value
+  };
+  const res = await fetch('/api/repos/apt/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!res.ok) return alert((await res.json().catch(() => ({}))).error || 'Failed to add APT repo');
+  pollProgress();
+}
+
+async function removeAptRepo(file) {
+  if (!confirm('Remove ' + file + '?')) return;
+  await fetch('/api/repos/apt/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file }) });
+  pollProgress();
+}
+
+async function addFlatpakRemote() {
+  const body = {
+    name: document.getElementById('fp-name').value,
+    url: document.getElementById('fp-url').value
+  };
+  const res = await fetch('/api/repos/flatpak/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  if (!res.ok) return alert((await res.json().catch(() => ({}))).error || 'Failed to add Flatpak remote');
+  pollProgress();
+}
+
+async function removeFlatpakRemote(name, flag) {
+  if (!confirm('Remove Flatpak remote ' + name + '?')) return;
+  await fetch('/api/repos/flatpak/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, flag }) });
+  pollProgress();
+}
+
 async function removeApp(appId, name) { if (!confirm('Uninstall ' + name + '?')) return; await fetch('/api/remove/' + encodeURIComponent(appId)); pollProgress(); }
 async function runUpdateAll() { await fetch('/api/update'); pollProgress(); }
 function toggleLogs() { const el = document.getElementById('t-logs'); el.style.display = el.style.display === 'block' ? 'none' : 'block'; }
@@ -2514,13 +2649,13 @@ async function pollProgress() {
       lastProgressDone = true;
       document.getElementById('t-pct').innerText = data.status === 'error' ? 'Failed' : 'Done';
       document.getElementById('t-fill').style.width = '100%';
-      document.getElementById('t-queue').innerText = data.status === 'error' ? 'Check Details for APT error.' : 'Completed successfully.';
+      document.getElementById('t-queue').innerText = data.status === 'error' ? 'Check Details for error.' : 'Completed successfully.';
       const logs = document.getElementById('t-logs');
       logs.innerText = (data.logs || []).join('\n');
       closeBtn.style.display = 'inline-block';
       if (data.status === 'error') { box.classList.add('error'); logs.style.display = 'block'; }
       else setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
-      await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
+      await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(), refreshStorage()]);
       if (detailRoute) openStorePage(detailRoute.type, detailRoute.id);
       else render();
     }
@@ -2758,6 +2893,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
 
+        content_len = int(self.headers.get("Content-Length", "0") or 0)
+        body_json = {}
+        if content_len > 0:
+            try:
+                body_json = json.loads(self.rfile.read(content_len).decode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+
         if parsed.path == "/api/ota/update":
             force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
             started = start_ota_update(force=force)
@@ -2777,6 +2920,90 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 ["sudo", "chroot", "/proc/1/root", "/bin/sh", "-c", "sleep 1; /sbin/reboot"],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
             )
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path.startswith("/api/move/"):
+            app_id = urllib.parse.unquote(parsed.path[len("/api/move/"):]).strip()
+            target = body_json.get("target", "sd")
+            app = get_app_by_id(app_id)
+            if not app:
+                self._send(404, "application/json", json.dumps({"error": "App not found"}))
+                return
+            pkg = resolve_debian_package(app)
+            steps = build_relocate_steps(pkg, target)
+            if not steps:
+                self._send(400, "application/json", json.dumps({"error": "No relocatable directories found for this app."}))
+                return
+            dirs = _find_relocatable_dirs(pkg) if target == "sd" else []
+            queue_apt_task(
+                f"Moving {app['name']} to {'SD Card' if target == 'sd' else 'Main Storage'}",
+                pkg,
+                steps,
+                update_if_stale=False,
+                post_relocate=(pkg, target, dirs),
+            )
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path == "/api/repos/apt/add":
+            name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
+            line = str(body_json.get("line", "")).strip()
+            key_url = str(body_json.get("key_url", "")).strip()
+            if not name or not line.startswith("deb "):
+                self._send(400, "application/json", json.dumps({"error": "Provide a repo name and a valid 'deb ...' line."}))
+                return
+            cmds = ["mkdir -p /etc/apt/keyrings"]
+            if key_url.startswith("http"):
+                keyring = f"/etc/apt/keyrings/{name}.gpg"
+                cmds.append(f"curl -fsSL {shlex.quote(key_url)} | gpg --dearmor --yes -o {shlex.quote(keyring)}")
+                if "signed-by=" not in line:
+                    line = line.replace("deb ", f"deb [signed-by={keyring}] ", 1)
+            list_path = f"/etc/apt/sources.list.d/{name}.list"
+            cmds.append(f"printf '%s\\n' {shlex.quote(line)} > {shlex.quote(list_path)}")
+            steps = [
+                (["sudo", "/bin/sh", "-c", " && ".join(cmds)], 5.0, 35.0),
+                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 35.0, 99.0),
+            ]
+            queue_apt_task(f"Adding APT repo: {name}", f"repo:{name}", steps)
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path == "/api/repos/apt/remove":
+            fname = os.path.basename(str(body_json.get("file", "")).strip())
+            if not fname or not (fname.endswith(".list") or fname.endswith(".sources")):
+                self._send(400, "application/json", json.dumps({"error": "Invalid source file."}))
+                return
+            steps = [
+                (["sudo", "rm", "-f", f"/etc/apt/sources.list.d/{fname}"], 5.0, 30.0),
+                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 30.0, 99.0),
+            ]
+            queue_apt_task(f"Removing APT repo: {fname}", f"rmrepo:{fname}", steps)
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path == "/api/repos/flatpak/add":
+            name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
+            url = str(body_json.get("url", "")).strip()
+            if not name or not url.startswith("http") or not shutil.which("flatpak"):
+                self._send(400, "application/json", json.dumps({"error": "Provide a name, valid .flatpakrepo URL, and ensure flatpak is installed."}))
+                return
+            steps = [
+                (["sudo", "flatpak", "remote-add", "--if-not-exists", "--system", name, url], 5.0, 50.0),
+                (["flatpak", "remote-add", "--if-not-exists", "--user", name, url], 50.0, 99.0),
+            ]
+            queue_apt_task(f"Adding Flatpak remote: {name}", f"fp:{name}", steps)
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
+        if parsed.path == "/api/repos/flatpak/remove":
+            name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
+            flag = body_json.get("flag", "--system")
+            if flag not in ("--system", "--user") or not name:
+                self._send(400, "application/json", json.dumps({"error": "Invalid remote parameters."}))
+                return
+            cmd = (["sudo"] if flag == "--system" else []) + ["flatpak", "remote-delete", "--force", flag, name]
+            queue_apt_task(f"Removing Flatpak remote: {name}", f"rmfp:{name}", [(cmd, 10.0, 99.0)])
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2864,6 +3091,14 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 "icons": [{"src": "/store-icon.png", "sizes": "192x192", "type": "image/png"}],
             }
             self._send(200, "application/manifest+json", json.dumps(manifest))
+            return
+
+        if parsed.path == "/api/storage":
+            self._send(200, "application/json", json.dumps(get_storage_info()))
+            return
+
+        if parsed.path == "/api/repos":
+            self._send(200, "application/json", json.dumps(list_repositories()))
             return
 
         if parsed.path == "/api/apps":
@@ -2955,20 +3190,44 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path.startswith("/api/install/"):
             pkg = urllib.parse.unquote(parsed.path[len("/api/install/"):]).strip()
+            target = qs.get("target", ["main"])[0]
+            source = qs.get("source", ["apt"])[0]
             if not pkg or pkg.startswith("-"):
                 self._send(400, "application/json", json.dumps({"error": "Invalid package"}))
                 return
-            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
-            queue_apt_task(f"Installing {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=True)
-            self._send(200, "application/json", json.dumps({"queued": pkg}))
+            if source == "flatpak" and shutil.which("flatpak"):
+                flag = "--system" if (target == "sd" and get_storage_info()["has_sd"]) else "--user"
+                cmd = (["sudo"] if flag == "--system" else []) + ["flatpak", "install", "-y", flag, "flathub", pkg]
+                queue_apt_task(f"Installing {pkg} (Flatpak → {target.upper()})", pkg, [(cmd, 5.0, 99.0)], update_if_stale=False)
+            else:
+                cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
+                steps = [(cmd, 2.0, 84.0 if target == "sd" else 99.0)]
+                if target == "sd" and get_storage_info()["has_sd"]:
+                    reloc_script = (
+                        f"python3 -c 'import importlib.util, subprocess; "
+                        f"spec=importlib.util.spec_from_file_location(\"sb\",\"/usr/local/bin/super-bridge.py\"); "
+                        f"m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                        f"dirs=m._find_relocatable_dirs({pkg!r}); "
+                        f"[subprocess.run(c, check=True) for c,_,_ in m.build_relocate_steps({pkg!r}, \"sd\")]; "
+                        f"db=m._load_relocated_db(); "
+                        f"(db.__setitem__({pkg!r}, dirs) if dirs else None); "
+                        f"m._save_relocated_db(db)'"
+                    )
+                    steps.append((["/bin/sh", "-c", reloc_script], 85.0, 99.0))
+                queue_apt_task(f"Installing {pkg} ({target.upper()})", pkg, steps, update_if_stale=True)
+            self._send(200, "application/json", json.dumps({"queued": pkg, "target": target}))
             return
 
         if parsed.path.startswith("/api/remove/"):
             app_id = urllib.parse.unquote(parsed.path[len("/api/remove/"):]).strip()
             app = get_app_by_id(app_id)
             pkg = resolve_debian_package(app) if app else app_id
-            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", "--", pkg]
-            queue_apt_task(f"Uninstalling {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=False)
+            safe_pkg = re.sub(r"[^a-zA-Z0-9._+-]", "_", pkg)
+            steps = [
+                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", "--", pkg], 2.0, 90.0),
+                (["sudo", "rm", "-rf", os.path.join(RELOCATED_DIR, safe_pkg)], 90.0, 99.0),
+            ]
+            queue_apt_task(f"Uninstalling {pkg}", pkg, steps, update_if_stale=False, post_relocate=(pkg, "main", []))
             self._send(200, "application/json", json.dumps({"queued": pkg}))
             return
 
