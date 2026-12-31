@@ -131,7 +131,10 @@ chroot "$CHROOT_DIR" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UT
     libgl1-mesa-dri libgl1-mesa-dri:i386 mesa-vulkan-drivers mesa-vulkan-drivers:i386 mesa-utils \
     libgl1 libgl1:i386 libegl1 libegl1:i386 libgbm1 libgbm1:i386 libc6:i386 \
     libasound2:i386 libasound2-plugins:i386 libpulse0:i386 libdbus-1-3:i386 libudev1:i386 \
-    hicolor-icon-theme adwaita-icon-theme librsvg2-common desktop-file-utils xdg-utils
+    hicolor-icon-theme adwaita-icon-theme librsvg2-common desktop-file-utils xdg-utils \
+    librsvg2-bin \
+    libxcb-composite0 libxcb-shape0 libxcb-xfixes0 \
+    libpixman-1-0 libxkbcommon0 libwayland-client0 libwayland-server0
 
 chroot "$CHROOT_DIR" apt-get clean || true
 
