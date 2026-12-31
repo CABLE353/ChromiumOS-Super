@@ -25,7 +25,7 @@ for tool in debootstrap mksquashfs grub-mkrescue grub-mkimage xorriso mformat; d
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: Missing required host tool: '$tool'"
         echo "Install prerequisites on WSL2 with:"
-        echo "  sudo apt-get update && sudo apt-get install -y debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools dosfstools"
+        echo "  sudo apt-get update && sudo apt-get install -y debootstrap squashfs-tools xorriso grub-pc-bin grub-efi-amd64-bin grub-common mtools dosfstools vboot-utils vboot-kernel-utils"
         exit 1
     fi
 done
@@ -86,6 +86,7 @@ chroot "$CHROOT_DIR" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UT
     apt-get install -y --no-install-recommends \
     linux-image-amd64 live-boot systemd-sysv udev kmod \
     bash coreutils findutils util-linux e2fsprogs dosfstools cgpt \
+    vboot-utils vboot-kernel-utils \
     sed gawk grep pciutils usbutils
 
 chroot "$CHROOT_DIR" apt-get clean
