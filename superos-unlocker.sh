@@ -2,12 +2,13 @@
 # ChromiumOS Super - Dual-Mode USB Metal Unlocker
 # Supports:
 #   1) ChromeOS Flex (Generic PC / MrChromebox Full ROM UEFI)
-#   2) Chromebook (Stock ChromeOS — Dev Mode + RW_LEGACY)
+#   2) Chromebook (Stock ChromeOS — Dev Mode + RW_LEGACY / Depthcharge)
 #
 # Leaves STATE (p1) 100% untouched. Optionally offloads heavy app directories
 # (Steam, Games, Flatpak, /opt, APT cache) to a secondary ext4 drive/SD card.
 #
 # Usage:
+#   sudo ./superos-unlocker.sh                   # Auto-detect ChromeOS disk
 #   sudo ./superos-unlocker.sh /dev/sdX          # SATA/USB SSD
 #   sudo ./superos-unlocker.sh /dev/nvme0n1      # NVMe SSD
 #   sudo ./superos-unlocker.sh /dev/mmcblk0      # Chromebook eMMC
@@ -16,27 +17,18 @@
 set -euo pipefail
 
 # ==============================================================================
-# [U0.0] GUARDRAILS, ARGUMENTS & CLEANUP TRAP
+# [U0.0] GUARDRAILS, ARGUMENTS, AUTO-DETECT & CLEANUP TRAP
 # ==============================================================================
 if [ "$EUID" -ne 0 ]; then
     echo "ERROR: Please run with sudo."
     exit 1
 fi
 
-TARGET_DEV="${1:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ASSETS_DIR="$SCRIPT_DIR/assets"
 SUPEROS_GITHUB_REPO="${SUPEROS_GITHUB_REPO:-CABLE353/ChromiumOS-Super}"
-SUPEROS_VERSION="$(tr -d '\r\n ' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "v0.2.6")"
+SUPEROS_VERSION="$(tr -d '\r\n ' < "$SCRIPT_DIR/VERSION" 2>/dev/null || echo "v1.0.0")"
 DEFAULT_ROOTFS_URL="${SUPEROS_ROOTFS_URL:-http://192.168.1.156:8080/superos-rootfs.tar.gz}"
-
-if [ -z "$TARGET_DEV" ] || [ ! -b "$TARGET_DEV" ]; then
-    echo "Usage: sudo $0 <target-disk-device>"
-    echo ""
-    echo "Detected disks:"
-    lsblk -d -o NAME,SIZE,MODEL,TRAN | sed 's/^/  /'
-    exit 1
-fi
 
 part_path() {
     local dev="$1" num="$2"
@@ -57,6 +49,63 @@ get_parent_disk() {
         echo "$src"
     fi
 }
+
+TARGET_DEV="${1:-}"
+if [ -n "$TARGET_DEV" ] && [ -b "$TARGET_DEV" ]; then
+    TARGET_DEV="$(get_parent_disk "$TARGET_DEV")"
+fi
+
+# Auto-detect ChromeOS / Flex drive if no drive argument was passed
+if [ -z "$TARGET_DEV" ]; then
+    echo "[U0.0] No drive argument provided — scanning for ChromeOS disk..."
+    LIVE_SRC=$(findmnt -no SOURCE /run/live/medium 2>/dev/null || findmnt -no SOURCE /lib/live/mount/medium 2>/dev/null || true)
+    LIVE_DISK="$(get_parent_disk "$LIVE_SRC" || true)"
+
+    CANDIDATES=()
+    while IFS= read -r dev; do
+        [ -n "$dev" ] || continue
+        [[ "$dev" == /dev/loop* || "$dev" == /dev/ram* || "$dev" == /dev/sr* || "$dev" == /dev/zram* ]] && continue
+        [ "$dev" = "$LIVE_DISK" ] && continue
+
+        P12=$(part_path "$dev" 12)
+        P3=$(part_path "$dev" 3)
+        if [ -b "$P12" ] && [ -b "$P3" ]; then
+            L12=$(blkid -o value -s PARTLABEL "$P12" 2>/dev/null || true)
+            L3=$(blkid -o value -s PARTLABEL "$P3" 2>/dev/null || true)
+            if [ "$L12" = "EFI-SYSTEM" ] && [ "$L3" = "ROOT-A" ]; then
+                CANDIDATES+=("$dev")
+            fi
+        fi
+    done < <(lsblk -dn -o PATH,TYPE | awk '$2=="disk"{print $1}')
+
+    if [ "${#CANDIDATES[@]}" -eq 1 ]; then
+        TARGET_DEV="${CANDIDATES[0]}"
+        echo "[U0.0] Auto-selected ChromeOS disk: $TARGET_DEV"
+    elif [ "${#CANDIDATES[@]}" -gt 1 ]; then
+        echo "[U0.0] Multiple ChromeOS disks found:"
+        for i in "${!CANDIDATES[@]}"; do
+            echo "  [$((i + 1))] $(lsblk -dn -o PATH,SIZE,TRAN,MODEL "${CANDIDATES[$i]}")"
+        done
+        read -r -p "Select drive [1-${#CANDIDATES[@]}]: " CHOICE
+        if [[ "$CHOICE" =~ ^[0-9]+$ ]] && [ "$CHOICE" -ge 1 ] && [ "$CHOICE" -le "${#CANDIDATES[@]}" ]; then
+            TARGET_DEV="${CANDIDATES[$((CHOICE - 1))]}"
+        else
+            echo "ERROR: Invalid selection."
+            exit 1
+        fi
+    else
+        echo "ERROR: No ChromeOS disk detected. Usage: sudo $0 <target-disk-device>"
+        echo ""
+        echo "Detected disks:"
+        lsblk -d -o NAME,SIZE,MODEL,TRAN | sed 's/^/  /'
+        exit 1
+    fi
+fi
+
+if [ ! -b "$TARGET_DEV" ]; then
+    echo "ERROR: '$TARGET_DEV' is not a valid block device."
+    exit 1
+fi
 
 MNT_ROOT="/mnt/superos_unlock_root"
 MNT_EFI="/mnt/superos_unlock_efi"
@@ -97,6 +146,7 @@ ACTIVE_SLOT="A"
 ACTIVE_ROOT="$ROOT_A"
 ACTIVE_KERN="$KERN_A"
 ACTIVE_KERN_NUM=2
+INACTIVE_KERN_NUM=4
 if command -v cgpt &>/dev/null && [ -b "$ROOT_B" ]; then
     PRIO_A=$(cgpt show -i 2 -P "$TARGET_DEV" 2>/dev/null || echo 1)
     PRIO_B=$(cgpt show -i 4 -P "$TARGET_DEV" 2>/dev/null || echo 0)
@@ -105,6 +155,7 @@ if command -v cgpt &>/dev/null && [ -b "$ROOT_B" ]; then
         ACTIVE_ROOT="$ROOT_B"
         ACTIVE_KERN="$KERN_B"
         ACTIVE_KERN_NUM=4
+        INACTIVE_KERN_NUM=2
     fi
 fi
 
@@ -131,18 +182,19 @@ while [ -z "$DEVICE_MODE" ]; do
     esac
 done
 
-# Verify dm-verity status before modifying a stock Chromebook rootfs offline
+# Check dm-verity status on stock Chromebook (automatically stripped in [U6.3] if vbutil_kernel is present)
 if [ "$DEVICE_MODE" = "chromebook" ]; then
     echo ""
     echo "[*] Chromebook (Stock ChromeOS / RW_LEGACY) mode selected."
     echo "    Skipping p12 GRUB/EFI patching to keep Depthcharge boot intact."
-    if command -v dump_kernel_config >/dev/null 2>&1 && [ -b "$ACTIVE_KERN" ]; then
+    if command -v vbutil_kernel >/dev/null 2>&1 && [ -f /usr/share/vboot/devkeys/kernel.keyblock ]; then
+        echo "[+] vbutil_kernel + devkeys detected: [U6.3] will strip dm-verity and re-sign KERN-$ACTIVE_SLOT automatically."
+    elif command -v dump_kernel_config >/dev/null 2>&1 && [ -b "$ACTIVE_KERN" ]; then
         KCFG="$(dump_kernel_config "$ACTIVE_KERN" 2>/dev/null || true)"
         if grep -qE 'dm_verity|root=/dev/dm-0|dm="' <<< "$KCFG"; then
             echo ""
-            echo "ERROR: Rootfs verification (dm-verity) is still ENABLED on $ACTIVE_KERN (KERN-$ACTIVE_SLOT)."
-            echo "Modifying ROOT-$ACTIVE_SLOT offline right now would prevent ChromeOS from booting."
-            echo ""
+            echo "ERROR: Rootfs verification (dm-verity) is still ENABLED on $ACTIVE_KERN (KERN-$ACTIVE_SLOT)"
+            echo "       and vbutil_kernel is unavailable on this live USB."
             echo "Boot into stock ChromeOS (Dev Mode), open Crosh -> 'shell', run:"
             echo "  sudo /usr/share/vboot/bin/make_dev_ssd.sh --remove_rootfs_verification --partition $ACTIVE_KERN_NUM"
             echo "Then reboot ChromeOS once, boot back into this USB, and re-run this script."
@@ -152,8 +204,8 @@ if [ "$DEVICE_MODE" = "chromebook" ]; then
         fi
     else
         echo ""
-        echo "[!] 'dump_kernel_config' is not available on this live USB to inspect KERN-$ACTIVE_SLOT."
-        echo "    Before continuing, you must have ALREADY run inside ChromeOS Dev Mode and rebooted:"
+        echo "[!] Neither vbutil_kernel nor dump_kernel_config is available on this live USB."
+        echo "    Before continuing, ensure you already ran inside ChromeOS Dev Mode and rebooted:"
         echo "      sudo /usr/share/vboot/bin/make_dev_ssd.sh --remove_rootfs_verification --partition $ACTIVE_KERN_NUM"
         echo ""
         read -r -p "Type YES if rootfs verification is already disabled (anything else aborts): " VERITY_ACK
@@ -394,7 +446,7 @@ echo "  EFI Partition: $EFI_PART ($( [ "$DEVICE_MODE" = "flex" ] && echo "PATCH"
 echo "  Active Root  : $ACTIVE_ROOT (ROOT-$ACTIVE_SLOT)"
 echo "  App Storage  : $( [ "$USE_SECONDARY" = true ] && echo "$SEC_PART (UUID=$SEC_UUID)" || echo "Single drive (STATE p1)" )"
 echo "  Assets Dir   : $ASSETS_DIR"
-echo "  STATE (p1)   : UNTOUCHED"
+echo "  STATE (p1)   : UNTOUCHED (except optional lsb-release AUSERVER lock)"
 echo "=================================================="
 read -r -p "Press Enter to begin unlocking (or Ctrl+C to abort)... " _
 
@@ -771,7 +823,7 @@ validate_payload() {
     if [ -s "$payload/VERSION" ]; then
         local pv
         pv="$(tr -d '\r\n ' < "$payload/VERSION")"
-        if ! printf '%s' "$pv" | grep -qE '^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z._-]+)?$'; then
+        if ! printf '%s' "$pv" | grep -qE '^v?[0-9]+(\.[0-9]+)*([.-][0-9A-Za-z._-]+)?$'; then
             log_err "VERSION tag looks malformed: '$pv'"
             errs=$((errs + 1))
         fi
@@ -926,7 +978,7 @@ main() {
 
     WORK_DIR=$(mktemp -d /tmp/superos-update.XXXXXX)
 
-echo "[2/5] Downloading host update payload..."
+    echo "[2/5] Downloading host update payload..."
     echo "      Source: $ASSET_URL"
     local ATTEMPT EXPECTED_SHA ACTUAL_SHA SHA_OK=false
     for ATTEMPT in 1 2; do
@@ -1517,87 +1569,45 @@ fi
 # ==============================================================================
 echo "[U6.0] Finalizing Depthcharge boot compatibility, GPT lock & anti-self-heal..."
 
-U7_DISK="${TARGET_DISK:-${DISK:-${1:-}}}"
-U7_ROOT_MNT="${ROOT_MNT:-}"
-
-if [ -z "$U7_DISK" ] || [ ! -b "$U7_DISK" ]; then
-    echo "ERROR [U7.0]: Target disk not set or invalid ('$U7_DISK')."
-    exit 1
-fi
-
-u7_part() {
-    local dev="$1" num="$2"
-    if [[ "$dev" =~ [0-9]$ ]]; then
-        echo "${dev}p${num}"
-    else
-        echo "${dev}${num}"
-    fi
-}
-
-# Detect active slot from GPT priorities (falls back to Slot A: KERN-A=2, ROOT-A=3)
-U7_PRIO_A=$(cgpt show -i 2 -P "$U7_DISK" 2>/dev/null || echo 1)
-U7_PRIO_B=$(cgpt show -i 4 -P "$U7_DISK" 2>/dev/null || echo 0)
-if [ "${U7_PRIO_B:-0}" -gt "${U7_PRIO_A:-0}" ]; then
-    U7_ACTIVE_KERN=4
-    U7_INACTIVE_KERN=2
-    U7_ACTIVE_ROOT=5
-else
-    U7_ACTIVE_KERN=2
-    U7_INACTIVE_KERN=4
-    U7_ACTIVE_ROOT=3
-fi
-
-U7_KERN_PART=$(u7_part "$U7_DISK" "$U7_ACTIVE_KERN")
-U7_ROOT_PART=$(u7_part "$U7_DISK" "$U7_ACTIVE_ROOT")
-U7_STATE_PART=$(u7_part "$U7_DISK" 1)
+STATE_PART=$(part_path "$TARGET_DEV" 1)
 
 # --- [U6.1] Disable ChromeOS A/B Auto-Updates (Reversible) ---
-echo "[U7.1] Disabling ChromeOS update_engine on rootfs & stateful..."
-U7_TEMP_ROOT=0
-if [ -z "$U7_ROOT_MNT" ] || ! mountpoint -q "$U7_ROOT_MNT" 2>/dev/null; then
-    U7_ROOT_MNT=$(mktemp -d /tmp/superos_u7_root.XXXXXX)
-    mount "$U7_ROOT_PART" "$U7_ROOT_MNT"
-    U7_TEMP_ROOT=1
+echo "[U6.1] Disabling ChromeOS update_engine on rootfs & stateful..."
+if [ -d "$MNT_ROOT/etc/init" ]; then
+    echo "manual" > "$MNT_ROOT/etc/init/update-engine.override"
 fi
 
-if [ -d "$U7_ROOT_MNT/etc/init" ]; then
-    echo "manual" > "$U7_ROOT_MNT/etc/init/update-engine.override"
-fi
-
-if [ -b "$U7_STATE_PART" ]; then
-    U7_STATE_MNT=$(mktemp -d /tmp/superos_u7_state.XXXXXX)
-    if mount "$U7_STATE_PART" "$U7_STATE_MNT" 2>/dev/null; then
-        mkdir -p "$U7_STATE_MNT/etc"
-        if [ -f "$U7_ROOT_MNT/etc/lsb-release" ]; then
-            grep -v '^CHROMEOS_AUSERVER=' "$U7_ROOT_MNT/etc/lsb-release" > "$U7_STATE_MNT/etc/lsb-release"
+if [ -b "$STATE_PART" ]; then
+    U6_STATE_MNT=$(mktemp -d /tmp/superos_u6_state.XXXXXX)
+    if mount "$STATE_PART" "$U6_STATE_MNT" 2>/dev/null; then
+        mkdir -p "$U6_STATE_MNT/etc"
+        if [ -f "$MNT_ROOT/etc/lsb-release" ]; then
+            grep -v '^CHROMEOS_AUSERVER=' "$MNT_ROOT/etc/lsb-release" > "$U6_STATE_MNT/etc/lsb-release"
         fi
-        echo 'CHROMEOS_AUSERVER=http://127.0.0.1' >> "$U7_STATE_MNT/etc/lsb-release"
+        echo 'CHROMEOS_AUSERVER=http://127.0.0.1' >> "$U6_STATE_MNT/etc/lsb-release"
         sync
-        umount "$U7_STATE_MNT"
+        umount "$U6_STATE_MNT"
     fi
-    rmdir "$U7_STATE_MNT" 2>/dev/null || true
+    rmdir "$U6_STATE_MNT" 2>/dev/null || true
 fi
 
 # Unmount rootfs BEFORE clearing the superblock bit so the kernel doesn't overwrite it on unmount
 sync
-if mountpoint -q "$U7_ROOT_MNT" 2>/dev/null; then
-    umount "$U7_ROOT_MNT"
-fi
-if [ "$U7_TEMP_ROOT" -eq 1 ]; then
-    rmdir "$U7_ROOT_MNT" 2>/dev/null || true
+if mountpoint -q "$MNT_ROOT" 2>/dev/null; then
+    umount "$MNT_ROOT"
 fi
 
 # --- [U6.2] Clear ChromeOS ext2/ext4 RO-Compat Bit (Offset 0x467 / 1127) ---
-echo "[U7.2] Clearing ChromeOS RO-compat superblock bit on $U7_ROOT_PART..."
-printf '\x00' | dd of="$U7_ROOT_PART" bs=1 seek=1127 count=1 conv=notrunc status=none
+echo "[U6.2] Clearing ChromeOS RO-compat superblock bit on $ACTIVE_ROOT..."
+printf '\x00' | dd of="$ACTIVE_ROOT" bs=1 seek=1127 count=1 conv=notrunc status=none
 sync
 
 # --- [U6.3] Strip dm-verity & Re-Sign Kernel for Depthcharge (Skipped on UEFI/Flex) ---
-if command -v vbutil_kernel >/dev/null 2>&1 && vbutil_kernel --verify "$U7_KERN_PART" >/dev/null 2>&1; then
-    echo "[U7.3] Stripping dm-verity and re-signing $U7_KERN_PART with ChromeOS devkeys..."
-    U7_KTMP=$(mktemp -d /tmp/superos_u7_kern.XXXXXX)
+if command -v vbutil_kernel >/dev/null 2>&1 && vbutil_kernel --verify "$ACTIVE_KERN" >/dev/null 2>&1; then
+    echo "[U6.3] Stripping dm-verity and re-signing $ACTIVE_KERN with ChromeOS devkeys..."
+    U6_KTMP=$(mktemp -d /tmp/superos_u6_kern.XXXXXX)
 
-    vbutil_kernel --verify "$U7_KERN_PART" --verbose | tail -n 1 > "$U7_KTMP/config.orig"
+    vbutil_kernel --verify "$ACTIVE_KERN" --verbose | tail -n 1 > "$U6_KTMP/config.orig"
     sed -E \
         -e 's/\bro\b/rw/g' \
         -e 's|root=/dev/dm-0|root=PARTUUID=%U/PARTNROFF=1|g' \
@@ -1605,24 +1615,24 @@ if command -v vbutil_kernel >/dev/null 2>&1 && vbutil_kernel --verify "$U7_KERN_
         -e 's/dm="[^"]*"//g' \
         -e 's/verity\.[^ ]*//g' \
         -e 's/  +/ /g' \
-        "$U7_KTMP/config.orig" > "$U7_KTMP/config.new"
+        "$U6_KTMP/config.orig" > "$U6_KTMP/config.new"
 
-    vbutil_kernel --repack "$U7_KERN_PART" \
-        --oldblob "$U7_KERN_PART" \
-        --config "$U7_KTMP/config.new" \
+    vbutil_kernel --repack "$ACTIVE_KERN" \
+        --oldblob "$ACTIVE_KERN" \
+        --config "$U6_KTMP/config.new" \
         --keyblock /usr/share/vboot/devkeys/kernel.keyblock \
         --signprivate /usr/share/vboot/devkeys/kernel_data_key.vbprivk \
         --version 1
 
-    rm -rf "$U7_KTMP"
+    rm -rf "$U6_KTMP"
 else
-    echo "[U7.3] $U7_KERN_PART is not a vboot-signed kernel (UEFI/Flex mode) — skipping vbutil_kernel."
+    echo "[U6.3] $ACTIVE_KERN is not a vboot-signed kernel (UEFI/Flex mode) — skipping vbutil_kernel."
 fi
 
 # --- [U6.4] Lock GPT Boot Priority to Patched Slot ---
-echo "[U7.4] Locking GPT boot priority to KERN-${U7_ACTIVE_KERN} (and zeroing KERN-${U7_INACTIVE_KERN})..."
-cgpt add -i "$U7_ACTIVE_KERN"   -P 15 -T 15 -S 1 "$U7_DISK"
-cgpt add -i "$U7_INACTIVE_KERN" -P 0  -T 0  -S 0 "$U7_DISK"
+echo "[U6.4] Locking GPT boot priority to KERN-${ACTIVE_KERN_NUM} (and zeroing KERN-${INACTIVE_KERN_NUM})..."
+cgpt add -i "$ACTIVE_KERN_NUM"   -P 15 -T 15 -S 1 "$TARGET_DEV"
+cgpt add -i "$INACTIVE_KERN_NUM" -P 0  -T 0  -S 0 "$TARGET_DEV"
 sync
 
 # ==============================================================================
@@ -1630,8 +1640,8 @@ sync
 # ==============================================================================
 echo "[U7.0] Unmounting and verifying $ACTIVE_ROOT..."
 sync
-umount "$MNT_ROOT"
-[ "$DEVICE_MODE" = "flex" ] && umount "$MNT_EFI"
+mountpoint -q "$MNT_ROOT" && umount "$MNT_ROOT"
+[ "$DEVICE_MODE" = "flex" ] && mountpoint -q "$MNT_EFI" && umount "$MNT_EFI"
 e2fsck -fy "$ACTIVE_ROOT" || true
 e2fsck -fn "$ACTIVE_ROOT"
 sync
