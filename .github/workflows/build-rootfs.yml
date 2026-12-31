@@ -26,8 +26,17 @@ jobs:
         run: |
           mkdir -p super_os
           sudo debootstrap --arch=amd64 --variant=minbase \
-            --include=sudo,curl,ca-certificates,dbus,python3,locales,nano,bash-completion,iputils-ping,net-tools \
+            --include=sudo,curl,ca-certificates,dbus,openssh-server,python3,locales,nano,bash-completion,iputils-ping,net-tools \
             bookworm super_os http://deb.debian.org/debian/
+
+          # Create chronos (UID 1000) and cros-serial (GID 402) for ChromeOS host parity
+          sudo chroot super_os /bin/bash -c '
+            groupadd -g 402 cros-serial || true
+            useradd -m -u 1000 -s /bin/bash -G sudo,dialout,plugdev,cros-serial chronos || true
+            echo "chronos ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/chronos
+            chmod 0440 /etc/sudoers.d/chronos
+            mkdir -p /run/sshd
+          '
 
           if [ -d debian-tools ]; then
             sudo mkdir -p super_os/usr/local/bin
