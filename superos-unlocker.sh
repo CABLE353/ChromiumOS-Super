@@ -278,8 +278,9 @@ if [ "$USE_SECONDARY" = true ]; then
     done
 
     SEC_DISKS=()
-    while read -r dev dtype size_b; do
+    while read -r dev dtype size_b ro_flag; do
         [ "$dtype" = "disk" ] || continue
+        [ "$ro_flag" = "0" ] || continue
         [ "$dev" = "$TARGET_DEV" ] && continue
         skip_live=false
         for ld in "${LIVE_DISKS[@]:-}"; do
@@ -287,11 +288,11 @@ if [ "$USE_SECONDARY" = true ]; then
         done
         [ "$skip_live" = true ] && continue
         case "$dev" in
-            /dev/loop*|/dev/zram*|/dev/ram*|/dev/sr*|/dev/dm-*) continue ;;
+            /dev/loop*|/dev/zram*|/dev/ram*|/dev/sr*|/dev/dm-*|*boot[0-9]*|*rpmb*) continue ;;
         esac
-        [ "${size_b:-0}" -gt 0 ] 2>/dev/null || continue
+        [ "${size_b:-0}" -ge 1073741824 ] 2>/dev/null || continue
         SEC_DISKS+=("$dev")
-    done < <(lsblk -d -n -b -p -o NAME,TYPE,SIZE 2>/dev/null || true)
+    done < <(lsblk -d -n -b -p -o NAME,TYPE,SIZE,RO 2>/dev/null || true)
 
     if [ ${#SEC_DISKS[@]} -eq 0 ]; then
         echo ""
@@ -412,28 +413,68 @@ if [ "$USE_SECONDARY" = true ]; then
     fi
 fi
 
-# Create app install directories on chosen secondary drive now
+# Prepare SD card & optionally migrate existing eMMC super_os (from STATE p1)
 if [ "$USE_SECONDARY" = true ] && [ -n "$SEC_PART" ]; then
     echo ""
-    echo "[*] Preparing app install directories on $SEC_PART..."
+    echo "[*] Preparing SD card / secondary drive ($SEC_PART) for full SuperOS rootfs..."
     SEC_UUID="$(blkid -s UUID -o value "$SEC_PART" 2>/dev/null || true)"
     [ -n "$SEC_UUID" ] || { echo "ERROR: Could not read UUID for $SEC_PART."; exit 1; }
 
     mkdir -p "$MNT_SEC"
     mount -o rw,suid,exec,noatime "$SEC_PART" "$MNT_SEC"
-    mkdir -p \
-        "$MNT_SEC/superos_apps/steam" \
-        "$MNT_SEC/superos_apps/games" \
-        "$MNT_SEC/superos_apps/flatpak" \
-        "$MNT_SEC/superos_apps/opt" \
-        "$MNT_SEC/superos_apps/apt-archives/partial"
-    chown -R 1000:1000 "$MNT_SEC/superos_apps/steam" "$MNT_SEC/superos_apps/games"
-    chown 0:0 "$MNT_SEC/superos_apps/flatpak" "$MNT_SEC/superos_apps/opt" "$MNT_SEC/superos_apps/apt-archives"
-    chmod 0755 "$MNT_SEC/superos_apps" "$MNT_SEC/superos_apps/steam" "$MNT_SEC/superos_apps/games" \
-               "$MNT_SEC/superos_apps/flatpak" "$MNT_SEC/superos_apps/opt" "$MNT_SEC/superos_apps/apt-archives"
+
+    STATE_PART="$(part_path "$TARGET_DEV" 1)"
+    MNT_STATE_MIG="$(mktemp -d /tmp/superos_state_mig.XXXXXX)"
+    if [ -b "$STATE_PART" ] && mount "$STATE_PART" "$MNT_STATE_MIG" 2>/dev/null; then
+        EMMC_ROOTFS="$MNT_STATE_MIG/dev_image/super_os"
+        if [ -x "$EMMC_ROOTFS/bin/bash" ]; then
+            EMMC_SIZE="$(du -sh "$EMMC_ROOTFS" 2>/dev/null | awk '{print $1}')"
+            echo ""
+            echo "[+] Found existing SuperOS Debian rootfs on eMMC ($EMMC_SIZE)!"
+            echo "  1) Move entire Debian rootfs directly to SD card (frees eMMC space)"
+            echo "  2) Backup as .tar.gz on SD card, then move to SD card (frees eMMC space)"
+            echo "  3) Copy to SD card only (leave eMMC copy intact as backup)"
+            echo "  4) Skip migration (start fresh on SD card)"
+            while :; do
+                read -r -p "Choose migration option [1-4]: " MIG_CHOICE
+                case "$MIG_CHOICE" in
+                    1|2|3|4) break ;;
+                    *) echo "Please enter 1, 2, 3, or 4." ;;
+                esac
+            done
+
+            if [ "$MIG_CHOICE" = "2" ]; then
+                BAK_TAR="$MNT_SEC/superos-emmc-backup-$(date +%Y%m%d-%H%M).tar.gz"
+                echo "[*] Archiving eMMC rootfs to $BAK_TAR..."
+                tar -czpf "$BAK_TAR" -C "$MNT_STATE_MIG/dev_image" super_os
+            fi
+
+            if [ "$MIG_CHOICE" = "1" ] || [ "$MIG_CHOICE" = "2" ] || [ "$MIG_CHOICE" = "3" ]; then
+                echo "[*] Copying super_os to $MNT_SEC/super_os (preserving permissions & symlinks)..."
+                rm -rf "$MNT_SEC/super_os"
+                cp -a "$EMMC_ROOTFS" "$MNT_SEC/super_os"
+                sync
+                if [ -x "$MNT_SEC/super_os/bin/bash" ]; then
+                    echo "[+] Verified $MNT_SEC/super_os on SD card."
+                    if [ "$MIG_CHOICE" = "1" ] || [ "$MIG_CHOICE" = "2" ]; then
+                        echo "[*] Removing old eMMC copy to free up STATE (p1)..."
+                        rm -rf "$EMMC_ROOTFS"
+                        sync
+                    fi
+                else
+                    echo "[!] Copy verification failed — leaving eMMC copy untouched."
+                fi
+            fi
+        else
+            echo "[*] No existing super_os found on eMMC. Fresh installs will unpack straight to the SD card."
+        fi
+        umount "$MNT_STATE_MIG" 2>/dev/null || true
+    fi
+    rmdir "$MNT_STATE_MIG" 2>/dev/null || true
+
     sync
     umount "$MNT_SEC"
-    echo "[+] Created superos_apps/{steam,games,flatpak,opt,apt-archives} on $SEC_PART (UUID=$SEC_UUID)"
+    echo "[+] Secondary rootfs configured on $SEC_PART (UUID=$SEC_UUID)"
 fi
 
 echo ""
@@ -558,10 +599,25 @@ set -euo pipefail
 
 GITHUB_REPO="__GITHUB_REPO__"
 DEFAULT_URL="https://github.com/${GITHUB_REPO}/releases/download/rootfs-latest/superos-rootfs.tar.gz"
-TARGET_DIR="/usr/local/super_os"
-UPGRADE_DIR="/usr/local/super_os.new"
-STAGING_DIR="/usr/local/.super_os_staging"
-TMP_ARCHIVE="/usr/local/.superos-rootfs.tar.gz"
+BASE_DIR="/usr/local"
+if [ -f /etc/superos-storage.conf ]; then
+    . /etc/superos-storage.conf
+    if [ "${MODE:-single}" = "secondary" ] && [ -n "${FS_UUID:-}" ]; then
+        SEC_MNT="${MOUNT_POINT:-/run/superos-storage}"
+        SEC_DEV="$(blkid -U "$FS_UUID" 2>/dev/null || findfs "UUID=$FS_UUID" 2>/dev/null || true)"
+        if [ -n "$SEC_DEV" ] && [ -b "$SEC_DEV" ]; then
+            mkdir -p "$SEC_MNT"
+            mountpoint -q "$SEC_MNT" || mount -o rw,suid,exec,noatime "$SEC_DEV" "$SEC_MNT"
+            BASE_DIR="$SEC_MNT"
+            echo "[*] Secondary SD rootfs detected — installing directly to $BASE_DIR/super_os"
+        fi
+    fi
+fi
+
+TARGET_DIR="$BASE_DIR/super_os"
+UPGRADE_DIR="$BASE_DIR/super_os.new"
+STAGING_DIR="$BASE_DIR/.super_os_staging"
+TMP_ARCHIVE="$BASE_DIR/.superos-rootfs.tar.gz"
 
 WIPE_MODE=false
 URL=""
@@ -1209,7 +1265,41 @@ script
 
     CHROOT="/usr/local/super_os"
     NEW_CHROOT="/usr/local/super_os.new"
-
+    
+    # --- [U4.3a0] Probe & Bind Full SD-Card Rootfs ---
+    SD_ROOTFS=0
+    if [ "$SD_ROOTFS" -eq 0 ] && [ -x "$NEW_CHROOT/bin/bash" ]; then
+        . /etc/superos-storage.conf
+        if [ "${MODE:-single}" = "secondary" ] && [ -n "${FS_UUID:-}" ]; then
+            SEC_MNT="${MOUNT_POINT:-/run/superos-storage}"
+            SEC_DEV=""
+            for _ in 1 2 3 4 5; do
+                SEC_DEV="$(blkid -U "$FS_UUID" 2>/dev/null || findfs "UUID=$FS_UUID" 2>/dev/null || true)"
+                [ -n "$SEC_DEV" ] && break
+                sleep 1
+            done
+            if [ -n "$SEC_DEV" ] && [ -b "$SEC_DEV" ]; then
+                mkdir -p "$SEC_MNT"
+                mountpoint -q "$SEC_MNT" || mount -o rw,suid,exec,noatime "$SEC_DEV" "$SEC_MNT" || true
+                if mountpoint -q "$SEC_MNT"; then
+                    if [ -x "$SEC_MNT/super_os.new/bin/bash" ]; then
+                        rm -rf "$SEC_MNT/super_os"
+                        mv "$SEC_MNT/super_os.new" "$SEC_MNT/super_os"
+                        sync
+                    fi
+                    if [ -x "$SEC_MNT/super_os/bin/bash" ]; then
+                        mkdir -p "$CHROOT"
+                        mountpoint -q "$CHROOT" || mount --bind "$SEC_MNT/super_os" "$CHROOT"
+                        SD_ROOTFS=1
+                        echo "[U4.3a0] Bound full SD-card rootfs ($SEC_DEV) to $CHROOT."
+                    fi
+                fi
+            else
+                echo "[!] [U4.3a0] SD card UUID=$FS_UUID not found; falling back to eMMC."
+            fi
+        fi
+    fi
+    
     if [ -x "$NEW_CHROOT/bin/bash" ]; then
         echo "[U4.3a] Applying staged SuperOS rootfs update..."
         if [ -d "$CHROOT/home/chronos/SuperOS_Share" ] && [ ! -L "$CHROOT/home/chronos/SuperOS_Share" ]; then
@@ -1274,7 +1364,7 @@ script
     mountpoint -q "$CHROOT_APP_DIR" || mount --bind "$HOST_APP_DIR" "$CHROOT_APP_DIR" || true
 
     # --- [U4.3d2] Optional Secondary Storage Offload (by UUID, POSIX sh safe) ---
-    if [ -f /etc/superos-storage.conf ]; then
+    if [ "$SD_ROOTFS" -eq 0 ] && [ -f /etc/superos-storage.conf ]; then
         . /etc/superos-storage.conf
         if [ "${MODE:-single}" = "secondary" ] && [ -n "${FS_UUID:-}" ]; then
             SEC_MNT="${MOUNT_POINT:-/run/superos-storage}"
