@@ -66,112 +66,8 @@ CURATED_BY_BIN = {c["bin"]: c for c in CURATED_APPS if c.get("bin")}
 
 
 # ==============================================================================
-# [B1.0] STORAGE DETECTION, RELOCATION (APT + FLATPAK) & REPO HELPERS
+# [B1.0] REPOSITORY HELPERS (APT & FLATPAK)
 # ==============================================================================
-SECONDARY_PROBE = "/opt"
-RELOCATED_DIR = "/opt/.superos_relocated"
-RELOCATED_DB = os.path.join(CONFIG_DIR, "relocated.json")
-
-
-def _load_relocated_db():
-    try:
-        with open(RELOCATED_DB, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
-        return {}
-
-
-def _save_relocated_db(db):
-    try:
-        with open(RELOCATED_DB, "w", encoding="utf-8") as f:
-            json.dump(db, f, indent=2)
-    except Exception:
-        pass
-
-
-def get_storage_info():
-    root_du = shutil.disk_usage("/")
-    info = {
-        "main": {"label": "Main Storage (eMMC)", "free": root_du.free, "total": root_du.total, "free_fmt": _fmt_bytes(root_du.free)},
-        "sd": None,
-        "has_sd": False,
-        "flatpak_installed": shutil.which("flatpak") is not None,
-    }
-    try:
-        if os.path.isdir(SECONDARY_PROBE) and os.stat(SECONDARY_PROBE).st_dev != os.stat("/").st_dev:
-            sd_du = shutil.disk_usage(SECONDARY_PROBE)
-            info["sd"] = {"label": "SD Card / Secondary", "free": sd_du.free, "total": sd_du.total, "free_fmt": _fmt_bytes(sd_du.free)}
-            info["has_sd"] = True
-    except Exception:
-        pass
-    return info
-
-
-def get_app_storage_location(pkg="", desktop_file=""):
-    if desktop_file:
-        if "/var/lib/flatpak/" in desktop_file:
-            return "sd" if get_storage_info()["has_sd"] else "main"
-        if "/.local/share/flatpak/" in desktop_file:
-            return "main"
-    if pkg and pkg in _load_relocated_db():
-        return "sd"
-    return "main"
-
-
-def _find_relocatable_dirs(pkg):
-    """Find safe, app-specific heavy directories owned by a Debian package."""
-    try:
-        res = subprocess.run(["dpkg", "-L", pkg], capture_output=True, text=True, timeout=5)
-        if res.returncode != 0:
-            return []
-    except Exception:
-        return []
-    base_pkg = re.sub(r"(\-installer|\-esr|\-bin|\-common|\-data)$", "", pkg.lower())
-    prefixes = (f"/usr/share/{pkg}", f"/usr/lib/{pkg}", f"/opt/{pkg}", f"/usr/share/games/{pkg}")
-    if base_pkg and base_pkg != pkg.lower():
-        prefixes += (f"/usr/share/{base_pkg}", f"/usr/lib/{base_pkg}", f"/opt/{base_pkg}")
-    found = []
-    for line in res.stdout.splitlines():
-        p = line.strip()
-        if p in prefixes and os.path.isdir(p) and not os.path.islink(p):
-            found.append(p)
-    return sorted(set(found))
-
-
-def build_relocate_steps(pkg, target):
-    """Return shell steps to move an APT package's heavy dirs to/from the SD card."""
-    safe_pkg = re.sub(r"[^a-zA-Z0-9._+-]", "_", pkg)
-    if target == "sd":
-        dirs = _find_relocatable_dirs(pkg)
-        if not dirs:
-            return []
-        cmds = [f"mkdir -p {shlex.quote(os.path.join(RELOCATED_DIR, safe_pkg))}"]
-        for d in dirs:
-            dst = os.path.join(RELOCATED_DIR, safe_pkg, d.lstrip("/"))
-            cmds.append(
-                f"mkdir -p {shlex.quote(os.path.dirname(dst))} && "
-                f"cp -a {shlex.quote(d)} {shlex.quote(dst)} && "
-                f"rm -rf {shlex.quote(d)} && "
-                f"ln -s {shlex.quote(dst)} {shlex.quote(d)}"
-            )
-        script = " && ".join(cmds)
-        return [(["sudo", "/bin/sh", "-c", script], 85.0, 99.0)]
-    else:
-        db = _load_relocated_db()
-        dirs = db.get(pkg, [])
-        if not dirs:
-            return []
-        cmds = []
-        for d in dirs:
-            src = os.path.join(RELOCATED_DIR, safe_pkg, d.lstrip("/"))
-            cmds.append(
-                f"if [ -L {shlex.quote(d)} ] && [ -d {shlex.quote(src)} ]; then "
-                f"rm -f {shlex.quote(d)} && cp -a {shlex.quote(src)} {shlex.quote(d)} && rm -rf {shlex.quote(src)}; fi"
-            )
-        cmds.append(f"rm -rf {shlex.quote(os.path.join(RELOCATED_DIR, safe_pkg))}")
-        return [(["sudo", "/bin/sh", "-c", " && ".join(cmds)], 10.0, 99.0)]
-
-
 def list_repositories():
     apt_repos = []
     for path in ["/etc/apt/sources.list"] + sorted(glob.glob("/etc/apt/sources.list.d/*.list")) + sorted(glob.glob("/etc/apt/sources.list.d/*.sources")):
@@ -194,7 +90,7 @@ def list_repositories():
 
     flatpak_remotes = []
     if shutil.which("flatpak"):
-        for scope_flag, scope_name in (("--system", "System (SD)" if get_storage_info()["has_sd"] else "System"), ("--user", "User (Main)")):
+        for scope_flag, scope_name in (("--system", "System"), ("--user", "User")):
             try:
                 res = subprocess.run(["flatpak", "remotes", scope_flag, "--columns=name,url"], capture_output=True, text=True, timeout=5)
                 if res.returncode == 0:
@@ -874,14 +770,6 @@ def apt_worker():
                 rc = _run_step(cmd, s0, s1)
                 if rc != 0:
                     break
-            if rc == 0 and item.get("post_relocate"):
-                pkg_r, tgt_r, dirs_r = item["post_relocate"]
-                db = _load_relocated_db()
-                if tgt_r == "sd" and dirs_r:
-                    db[pkg_r] = dirs_r
-                elif tgt_r == "main":
-                    db.pop(pkg_r, None)
-                _save_relocated_db(db)
         except Exception as e:
             _append_log(f"ERROR: {e}")
             rc = 1
@@ -1447,7 +1335,6 @@ def get_package_details(pkg_name="", app_id=""):
         "port": app["port"] if app else None,
         "exec_cmd": ("super " + " ".join(app["exec_tokens"])) if app else "",
         "icon_url": f"/api/icon/{urllib.parse.quote(app['id'])}" if app else f"/api/pkg-icon/{urllib.parse.quote(resolved_pkg)}",
-        "storage_location": get_app_storage_location(resolved_pkg, app["desktop_file"] if app else ""),
         "is_flatpak": bool(app and "flatpak" in app.get("desktop_file", "")),
         "flathub_id": cur.get("flathub_id", "") if cur else "",
     }
@@ -1906,7 +1793,6 @@ const HERO_CANDIDATES = [
 let allApps = [];
 let featured = [];
 let upgradable = [];
-let storageInfo = { has_sd: false, main: { free_fmt: '?' }, sd: null, flatpak_installed: false };
 let appsLoadError = "";
 let featuredLoadError = "";
 let hostVersion = "unknown";
@@ -2050,17 +1936,10 @@ function goBackFromDetail() {
 
 async function init() {
   refreshOta(true);
-  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(), refreshStorage()]);
+  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
   detailRoute = parseHash();
   if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
   else render();
-}
-
-async function refreshStorage() {
-  try {
-    const res = await fetch('/api/storage', { cache: 'no-store' });
-    if (res.ok) storageInfo = await res.json();
-  } catch (e) {}
 }
 
 async function refreshApps() {
@@ -2238,7 +2117,7 @@ function render() {
               <h1 class="hero-title" onclick="openPkgPage('${esc(s.pkg)}')">${esc(s.title)}</h1>
               <p class="hero-desc">${esc(s.desc)}</p>
               <div style="display:flex;gap:10px;">
-                <button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(s.pkg)}', storageInfo.has_sd ? 'sd' : 'main')">Install</button>
+                <button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(s.pkg)}')">Install</button>
                 <button class="btn btn-outline" style="padding:10px 18px;" onclick="openPkgPage('${esc(s.pkg)}')">View Page</button>
               </div>
             </div>
@@ -2441,7 +2320,7 @@ function storeTile(pkg) {
   const btnHtml = pkg.installed_id
     ? `<button class="btn btn-play btn-flex" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
     : (pkg.installed ? `<button class="btn btn-flat btn-flex" onclick="${clickFn}">Installed</button>`
-                     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}', storageInfo.has_sd ? 'sd' : 'main')">Install</button>`);
+                     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
   return `
     <div class="card">
       <div class="card-click" onclick="${clickFn}">
@@ -2461,7 +2340,7 @@ function storeListRow(pkg) {
   const btnHtml = pkg.installed_id
     ? `<button class="btn btn-play" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
     : (pkg.installed ? `<button class="btn btn-flat" onclick="${clickFn}">Installed</button>`
-                     : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}', storageInfo.has_sd ? 'sd' : 'main')">Install</button>`);
+                     : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
   return `
     <div class="list-row">
       <div class="row-click" onclick="${clickFn}">
@@ -2496,28 +2375,14 @@ async function openStorePage(type, id) {
   const similar = (d.installed ? allApps.filter(a => !a.is_system && a.id !== d.app_id && a.category === d.category)
                                : uninstalledFeatured().filter(f => f.name !== d.package && f.cat === d.category)).slice(0, 4);
 
-  const moveTarget = d.storage_location === 'sd' ? 'main' : 'sd';
-  const moveLabel = moveTarget === 'sd' ? 'Move to SD Card' : 'Move to Main';
-  const moveBtn = (storageInfo.has_sd && !d.is_flatpak)
-    ? `<button class="btn btn-flat" onclick="moveApp('${esc(d.app_id)}', '${moveTarget}')">${moveLabel}</button>` : '';
-
-  const targetSelect = storageInfo.has_sd ? `
-    <select id="install-target" class="btn btn-flat" style="text-transform:none;">
-      <option value="sd">Install to: SD Card (${esc(storageInfo.sd.free_fmt)} free)</option>
-      <option value="main">Install to: Main (${esc(storageInfo.main.free_fmt)} free)</option>
-    </select>` : '';
-
-  const actionBtns = d.installed
-    ? `<button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
-       <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
-       ${moveBtn}
-       <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>`
-    : `${targetSelect}
-       <button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}', document.getElementById('install-target')?.value || 'main')">Install</button>`;
+    const actionBtns = d.installed
+  ? `<button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
+     <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
+     <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>`
+  : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}')">Install</button>`;
 
   const infoItems = [];
   if (d.package) infoItems.push(`<li>Package: <code>${esc(d.package)}</code> (${esc(d.arch)})</li>`);
-  if (d.installed) infoItems.push(`<li>Storage: <b>${d.storage_location === 'sd' ? 'SD Card / Secondary' : 'Main Storage (eMMC)'}</b></li>`);
   if (d.installed_size && d.installed_size !== '—') infoItems.push(`<li>Installed size: ${esc(d.installed_size)}</li>`);
   if (d.exec_cmd) infoItems.push(`<li>Launch command: <code>${esc(d.exec_cmd)}</code></li>`);
   if (d.homepage) infoItems.push(`<li>Homepage: <a href="${esc(d.homepage)}" target="_blank" style="color:#1967D2;">${esc(d.homepage)}</a></li>`);
@@ -2544,7 +2409,6 @@ async function openStorePage(type, id) {
           <div class="sp-pub">${esc(d.publisher)}</div>
           <div class="sp-badge-line">
             <span class="sp-pill">${d.installed ? 'INSTALLED' : 'APT'}</span>
-            ${d.installed ? `<span class="sp-pill">${d.storage_location === 'sd' ? 'SD CARD' : 'MAIN'}</span>` : ''}
             <span>${esc(d.category)}</span>
             ${d.section ? `<span>&bull; ${esc(d.section)}</span>` : ''}
           </div>
@@ -2602,22 +2466,8 @@ function openLightbox(url) { document.getElementById('lightbox-img').src = url; 
 function launchApp(appId) { fetch('/api/exec/' + encodeURIComponent(appId)); }
 function pinApp(port, appId) { window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), 'superos_pin_' + port); }
 
-async function installPkg(pkg, target='main') {
-  await fetch('/api/install/' + encodeURIComponent(pkg) + '?target=' + encodeURIComponent(target));
-  pollProgress();
-}
-
-async function moveApp(appId, target) {
-  const res = await fetch('/api/move/' + encodeURIComponent(appId), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target })
-  });
-  if (!res.ok) {
-    const j = await res.json().catch(() => ({}));
-    alert(j.error || 'Move failed');
-    return;
-  }
+async function installPkg(pkg) {
+  await fetch('/api/install/' + encodeURIComponent(pkg));
   pollProgress();
 }
 
@@ -2712,7 +2562,7 @@ async function pollProgress() {
       closeBtn.style.display = 'inline-block';
       if (data.status === 'error') { box.classList.add('error'); logs.style.display = 'block'; }
       else setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
-      await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(), refreshStorage()]);
+      await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
       if (detailRoute) openStorePage(detailRoute.type, detailRoute.id);
       else render();
     }
@@ -2981,29 +2831,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
-        if parsed.path.startswith("/api/move/"):
-            app_id = urllib.parse.unquote(parsed.path[len("/api/move/"):]).strip()
-            target = body_json.get("target", "sd")
-            app = get_app_by_id(app_id)
-            if not app:
-                self._send(404, "application/json", json.dumps({"error": "App not found"}))
-                return
-            pkg = resolve_debian_package(app)
-            steps = build_relocate_steps(pkg, target)
-            if not steps:
-                self._send(400, "application/json", json.dumps({"error": "No relocatable directories found for this app."}))
-                return
-            dirs = _find_relocatable_dirs(pkg) if target == "sd" else []
-            queue_apt_task(
-                f"Moving {app['name']} to {'SD Card' if target == 'sd' else 'Main Storage'}",
-                pkg,
-                steps,
-                update_if_stale=False,
-                post_relocate=(pkg, target, dirs),
-            )
-            self._send(200, "application/json", json.dumps({"ok": True}))
-            return
-
+        
         if parsed.path == "/api/repos/apt/add":
             name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
             line = str(body_json.get("line", "")).strip()
@@ -3178,10 +3006,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/manifest+json", json.dumps(manifest))
             return
 
-        if parsed.path == "/api/storage":
-            self._send(200, "application/json", json.dumps(get_storage_info()))
-            return
-
         if parsed.path == "/api/repos":
             self._send(200, "application/json", json.dumps(list_repositories()))
             return
@@ -3275,45 +3099,20 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         if parsed.path.startswith("/api/install/"):
             pkg = urllib.parse.unquote(parsed.path[len("/api/install/"):]).strip()
-            target = qs.get("target", ["main"])[0]
-            source = qs.get("source", ["apt"])[0]
             if not pkg or pkg.startswith("-"):
                 self._send(400, "application/json", json.dumps({"error": "Invalid package"}))
                 return
-            if source == "flatpak" and shutil.which("flatpak"):
-                flag = "--system" if (target == "sd" and get_storage_info()["has_sd"]) else "--user"
-                cmd = (["sudo"] if flag == "--system" else []) + ["flatpak", "install", "-y", flag, "flathub", pkg]
-                queue_apt_task(f"Installing {pkg} (Flatpak → {target.upper()})", pkg, [(cmd, 5.0, 99.0)], update_if_stale=False)
-            else:
-                cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
-                steps = [(cmd, 2.0, 84.0 if target == "sd" else 99.0)]
-                if target == "sd" and get_storage_info()["has_sd"]:
-                    reloc_code = (
-                        "import importlib.util, subprocess, sys; "
-                        "pkg = sys.argv[1]; "
-                        "spec = importlib.util.spec_from_file_location('sb', '/usr/local/bin/super-bridge.py'); "
-                        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
-                        "dirs = m._find_relocatable_dirs(pkg); "
-                        "[subprocess.run(c, check=True) for c, _, _ in m.build_relocate_steps(pkg, 'sd')]; "
-                        "db = m._load_relocated_db(); "
-                        "(db.__setitem__(pkg, dirs) if dirs else None); "
-                        "m._save_relocated_db(db)"
-                    )
-                    steps.append((["python3", "-c", reloc_code, pkg], 85.0, 99.0))
-                queue_apt_task(f"Installing {pkg} ({target.upper()})", pkg, steps, update_if_stale=True)
-            self._send(200, "application/json", json.dumps({"queued": pkg, "target": target}))
+            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
+            queue_apt_task(f"Installing {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=True)
+            self._send(200, "application/json", json.dumps({"queued": pkg}))
             return
 
         if parsed.path.startswith("/api/remove/"):
             app_id = urllib.parse.unquote(parsed.path[len("/api/remove/"):]).strip()
             app = get_app_by_id(app_id)
             pkg = resolve_debian_package(app) if app else app_id
-            safe_pkg = re.sub(r"[^a-zA-Z0-9._+-]", "_", pkg)
-            steps = [
-                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", "--", pkg], 2.0, 90.0),
-                (["sudo", "rm", "-rf", os.path.join(RELOCATED_DIR, safe_pkg)], 90.0, 99.0),
-            ]
-            queue_apt_task(f"Uninstalling {pkg}", pkg, steps, update_if_stale=False, post_relocate=(pkg, "main", []))
+            cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", "--", pkg]
+            queue_apt_task(f"Uninstalling {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=False)
             self._send(200, "application/json", json.dumps({"queued": pkg}))
             return
 
