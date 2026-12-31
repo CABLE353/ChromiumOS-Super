@@ -1513,9 +1513,122 @@ else
 fi
 
 # ==============================================================================
-# [U6.0] CLEAN UNMOUNT & STRICT FILESYSTEM VERIFICATION
+# [U6.0] DEPTHCHARGE KERNEL UNLOCK, GPT SLOT LOCK & ANTI-SELF-HEAL
 # ==============================================================================
-echo "[U6.0] Unmounting and verifying $ACTIVE_ROOT..."
+echo "[U6.0] Finalizing Depthcharge boot compatibility, GPT lock & anti-self-heal..."
+
+U7_DISK="${TARGET_DISK:-${DISK:-${1:-}}}"
+U7_ROOT_MNT="${ROOT_MNT:-}"
+
+if [ -z "$U7_DISK" ] || [ ! -b "$U7_DISK" ]; then
+    echo "ERROR [U7.0]: Target disk not set or invalid ('$U7_DISK')."
+    exit 1
+fi
+
+u7_part() {
+    local dev="$1" num="$2"
+    if [[ "$dev" =~ [0-9]$ ]]; then
+        echo "${dev}p${num}"
+    else
+        echo "${dev}${num}"
+    fi
+}
+
+# Detect active slot from GPT priorities (falls back to Slot A: KERN-A=2, ROOT-A=3)
+U7_PRIO_A=$(cgpt show -i 2 -P "$U7_DISK" 2>/dev/null || echo 1)
+U7_PRIO_B=$(cgpt show -i 4 -P "$U7_DISK" 2>/dev/null || echo 0)
+if [ "${U7_PRIO_B:-0}" -gt "${U7_PRIO_A:-0}" ]; then
+    U7_ACTIVE_KERN=4
+    U7_INACTIVE_KERN=2
+    U7_ACTIVE_ROOT=5
+else
+    U7_ACTIVE_KERN=2
+    U7_INACTIVE_KERN=4
+    U7_ACTIVE_ROOT=3
+fi
+
+U7_KERN_PART=$(u7_part "$U7_DISK" "$U7_ACTIVE_KERN")
+U7_ROOT_PART=$(u7_part "$U7_DISK" "$U7_ACTIVE_ROOT")
+U7_STATE_PART=$(u7_part "$U7_DISK" 1)
+
+# --- [U6.1] Disable ChromeOS A/B Auto-Updates (Reversible) ---
+echo "[U7.1] Disabling ChromeOS update_engine on rootfs & stateful..."
+U7_TEMP_ROOT=0
+if [ -z "$U7_ROOT_MNT" ] || ! mountpoint -q "$U7_ROOT_MNT" 2>/dev/null; then
+    U7_ROOT_MNT=$(mktemp -d /tmp/superos_u7_root.XXXXXX)
+    mount "$U7_ROOT_PART" "$U7_ROOT_MNT"
+    U7_TEMP_ROOT=1
+fi
+
+if [ -d "$U7_ROOT_MNT/etc/init" ]; then
+    echo "manual" > "$U7_ROOT_MNT/etc/init/update-engine.override"
+fi
+
+if [ -b "$U7_STATE_PART" ]; then
+    U7_STATE_MNT=$(mktemp -d /tmp/superos_u7_state.XXXXXX)
+    if mount "$U7_STATE_PART" "$U7_STATE_MNT" 2>/dev/null; then
+        mkdir -p "$U7_STATE_MNT/etc"
+        if [ -f "$U7_ROOT_MNT/etc/lsb-release" ]; then
+            grep -v '^CHROMEOS_AUSERVER=' "$U7_ROOT_MNT/etc/lsb-release" > "$U7_STATE_MNT/etc/lsb-release"
+        fi
+        echo 'CHROMEOS_AUSERVER=http://127.0.0.1' >> "$U7_STATE_MNT/etc/lsb-release"
+        sync
+        umount "$U7_STATE_MNT"
+    fi
+    rmdir "$U7_STATE_MNT" 2>/dev/null || true
+fi
+
+# Unmount rootfs BEFORE clearing the superblock bit so the kernel doesn't overwrite it on unmount
+sync
+if mountpoint -q "$U7_ROOT_MNT" 2>/dev/null; then
+    umount "$U7_ROOT_MNT"
+fi
+if [ "$U7_TEMP_ROOT" -eq 1 ]; then
+    rmdir "$U7_ROOT_MNT" 2>/dev/null || true
+fi
+
+# --- [U6.2] Clear ChromeOS ext2/ext4 RO-Compat Bit (Offset 0x467 / 1127) ---
+echo "[U7.2] Clearing ChromeOS RO-compat superblock bit on $U7_ROOT_PART..."
+printf '\x00' | dd of="$U7_ROOT_PART" bs=1 seek=1127 count=1 conv=notrunc status=none
+sync
+
+# --- [U6.3] Strip dm-verity & Re-Sign Kernel for Depthcharge (Skipped on UEFI/Flex) ---
+if command -v vbutil_kernel >/dev/null 2>&1 && vbutil_kernel --verify "$U7_KERN_PART" >/dev/null 2>&1; then
+    echo "[U7.3] Stripping dm-verity and re-signing $U7_KERN_PART with ChromeOS devkeys..."
+    U7_KTMP=$(mktemp -d /tmp/superos_u7_kern.XXXXXX)
+
+    vbutil_kernel --verify "$U7_KERN_PART" --verbose | tail -n 1 > "$U7_KTMP/config.orig"
+    sed -E \
+        -e 's/\bro\b/rw/g' \
+        -e 's|root=/dev/dm-0|root=PARTUUID=%U/PARTNROFF=1|g' \
+        -e 's/dm_verity\.[^ ]*//g' \
+        -e 's/dm="[^"]*"//g' \
+        -e 's/verity\.[^ ]*//g' \
+        -e 's/  +/ /g' \
+        "$U7_KTMP/config.orig" > "$U7_KTMP/config.new"
+
+    vbutil_kernel --repack "$U7_KERN_PART" \
+        --oldblob "$U7_KERN_PART" \
+        --config "$U7_KTMP/config.new" \
+        --keyblock /usr/share/vboot/devkeys/kernel.keyblock \
+        --signprivate /usr/share/vboot/devkeys/kernel_data_key.vbprivk \
+        --version 1
+
+    rm -rf "$U7_KTMP"
+else
+    echo "[U7.3] $U7_KERN_PART is not a vboot-signed kernel (UEFI/Flex mode) — skipping vbutil_kernel."
+fi
+
+# --- [U6.4] Lock GPT Boot Priority to Patched Slot ---
+echo "[U7.4] Locking GPT boot priority to KERN-${U7_ACTIVE_KERN} (and zeroing KERN-${U7_INACTIVE_KERN})..."
+cgpt add -i "$U7_ACTIVE_KERN"   -P 15 -T 15 -S 1 "$U7_DISK"
+cgpt add -i "$U7_INACTIVE_KERN" -P 0  -T 0  -S 0 "$U7_DISK"
+sync
+
+# ==============================================================================
+# [U7.0] CLEAN UNMOUNT & STRICT FILESYSTEM VERIFICATION
+# ==============================================================================
+echo "[U7.0] Unmounting and verifying $ACTIVE_ROOT..."
 sync
 umount "$MNT_ROOT"
 [ "$DEVICE_MODE" = "flex" ] && umount "$MNT_EFI"
