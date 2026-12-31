@@ -4,7 +4,8 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - 'debian-tools/**'
+      - 'build_rootfs.sh'
+      - 'assets/**'
       - '.github/workflows/build-rootfs.yml'
 
 permissions:
@@ -17,62 +18,23 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Install debootstrap
+      - name: Install host build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y debootstrap pigz
 
-      - name: Build Debian rootfs
+      - name: Build SuperOS Debian Rootfs
         run: |
-          mkdir -p super_os
-          sudo debootstrap --arch=amd64 --variant=minbase \
-            --include=sudo,curl,wget,ca-certificates,dbus,dbus-x11,openssh-server,openssh-client,python3,python3-pip,python3-jinja2,locales,tzdata,nano,bash-completion,iputils-ping,iproute2,net-tools,pciutils,git,zstd \
-            bookworm super_os http://deb.debian.org/debian/
-
-          # Install SuperOS GUI, Wayland/X11, Audio, Vulkan, Icon & Store runtime stack
-          sudo chroot super_os /bin/bash -c '
-            export DEBIAN_FRONTEND=noninteractive
-            dpkg --add-architecture i386
-            apt-get update
-            apt-get install -y --no-install-recommends \
-              xwayland x11-utils x11-xserver-utils xterm wmctrl xdotool zenity \
-              openbox xfwm4 bubblewrap gdebi-core \
-              pulseaudio pulseaudio-utils alsa-utils \
-              libgl1 libgl1-mesa-dri libegl1 mesa-utils mesa-vulkan-drivers vulkan-tools \
-              qtwayland5 \
-              hicolor-icon-theme adwaita-icon-theme librsvg2-common desktop-file-utils xdg-utils \
-              fonts-liberation fonts-dejavu-core xfonts-base xfonts-75dpi xfonts-100dpi
-
-            # Create chronos (UID 1000) and cros-serial (GID 402) for ChromeOS host parity
-            groupadd -g 402 cros-serial || true
-            useradd -m -u 1000 -s /bin/bash -G sudo,audio,video,render,dialout,plugdev,cros-serial chronos || true
-            echo "chronos ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/chronos
-            chmod 0440 /etc/sudoers.d/chronos
-            mkdir -p /run/sshd
-          '
-
-          # Bake in sommelier, super, super-bridge.py, superos-audio-feeder.py, etc.
-          if [ -d debian-tools ]; then
-            sudo mkdir -p super_os/usr/local/bin
-            sudo cp -a debian-tools/* super_os/usr/local/bin/
-            sudo chmod +x super_os/usr/local/bin/* || true
-          fi
-
-          # Clean apt cache to keep tarball lean
-          sudo rm -rf super_os/var/lib/apt/lists/* super_os/var/cache/apt/archives/*.deb
-
-      - name: Package superos-rootfs.tar.gz
-        run: |
-          sudo tar --numeric-owner -cf - super_os | pigz -9 > superos-rootfs.tar.gz
-          sha256sum superos-rootfs.tar.gz > superos-rootfs.tar.gz.sha256
+          chmod +x build_rootfs.sh
+          sudo ./build_rootfs.sh
 
       - name: Publish to rootfs-latest release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: rootfs-latest
           name: SuperOS Debian Rootfs (Latest)
-          body: Automated Debian rootfs build for `superos-install`.
+          body: Automated Debian rootfs build from `build_rootfs.sh` for `superos-install`.
           make_latest: false
           files: |
-            superos-rootfs.tar.gz
-            superos-rootfs.tar.gz.sha256
+            dist/superos-rootfs.tar.gz
+            dist/superos-rootfs.tar.gz.sha256
