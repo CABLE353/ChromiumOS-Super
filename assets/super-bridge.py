@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """ChromiumOS Super Store & Native Shelf Bridge (Chromium Palette / Classic Play Layout)."""
 
+# ==============================================================================
+# [B0.0] IMPORTS, ENVIRONMENT & CURATED CATALOG
+# ==============================================================================
 import base64
 import glob
 import hashlib
@@ -33,9 +36,40 @@ CONFIG_DIR = "/home/chronos/.config/chromiumos-super"
 ICON_CACHE_DIR = os.path.join(CONFIG_DIR, "icon_cache")
 os.makedirs(ICON_CACHE_DIR, exist_ok=True)
 
-SECONDARY_MOUNT = "/run/superos-storage"
-SECONDARY_APPS = os.path.join(SECONDARY_MOUNT, "superos_apps")
-RELOCATED_DIR = os.path.join(SECONDARY_APPS, "relocated")
+STORE_NAME = "ChromiumOS Super Store"
+USER_AGENT = "ChromiumOS-Super-Store/0.2.8.2"
+
+CURATED_APPS = [
+    {"name": "steam-installer", "bin": "steam", "title": "Steam", "cat": "Games", "flathub_id": "com.valvesoftware.Steam", "color": "#1B2838", "desc": "PC gaming client with Proton compatibility for Windows games."},
+    {"name": "vlc", "bin": "vlc", "title": "VLC Media Player", "cat": "Media", "flathub_id": "org.videolan.VLC", "color": "#EF6C00", "desc": "Plays local video, audio, DVDs, and network streams with minimal overhead."},
+    {"name": "gimp", "bin": "gimp", "title": "GIMP", "cat": "Graphics", "flathub_id": "org.gimp.GIMP", "color": "#5D4037", "desc": "Full-featured GNU Image Manipulation Program for photo editing and retouching."},
+    {"name": "inkscape", "bin": "inkscape", "title": "Inkscape", "cat": "Graphics", "flathub_id": "org.inkscape.Inkscape", "color": "#37474F", "desc": "Vector graphics editor for SVG icons, logos, diagrams, and print layouts."},
+    {"name": "libreoffice", "bin": "libreoffice", "title": "LibreOffice", "cat": "Office", "flathub_id": "org.libreoffice.LibreOffice", "color": "#2E7D32", "desc": "Complete open-source office suite with Writer, Calc, and Impress."},
+    {"name": "thunar", "bin": "thunar", "title": "Thunar File Manager", "cat": "Tools", "flathub_id": "org.xfce.thunar", "color": "#1565C0", "desc": "Fast file manager with tabs, split view, and ChromeOS MyFiles access."},
+    {"name": "geany", "bin": "geany", "title": "Geany IDE", "cat": "Tools", "flathub_id": "org.geany.Geany", "color": "#00838F", "desc": "Lightweight, snappy code editor and IDE for scripts, C, and Python."},
+    {"name": "audacity", "bin": "audacity", "title": "Audacity", "cat": "Media", "flathub_id": "org.audacityteam.Audacity", "color": "#283593", "desc": "Multi-track audio editor, recorder, and sound mixing utility."},
+    {"name": "firefox-esr", "bin": "firefox-esr", "title": "Firefox ESR", "cat": "Internet", "flathub_id": "org.mozilla.firefox", "color": "#D84315", "desc": "Desktop Mozilla Firefox browser running natively inside ChromiumOS Super."},
+    {"name": "krita", "bin": "krita", "title": "Krita", "cat": "Graphics", "flathub_id": "org.kde.krita", "color": "#6A1B9A", "desc": "Digital painting, concept art, and illustration studio built for artists."},
+    {"name": "filezilla", "bin": "filezilla", "title": "FileZilla", "cat": "Internet", "flathub_id": "org.filezillaproject.Filezilla", "color": "#C62828", "desc": "Fast FTP, FTPS, and SFTP file transfer client with queue management."},
+    {"name": "obs-studio", "bin": "obs", "title": "OBS Studio", "cat": "Media", "flathub_id": "com.obsproject.Studio", "color": "#263238", "desc": "Screen recording and live streaming studio."},
+    {"name": "retroarch", "bin": "retroarch", "title": "RetroArch", "cat": "Games", "flathub_id": "org.libretro.RetroArch", "color": "#455A64", "desc": "Unified frontend for classic retro console emulators and game engines."},
+    {"name": "dosbox", "bin": "dosbox", "title": "DOSBox", "cat": "Games", "flathub_id": "", "color": "#5D4037", "desc": "x86 emulator for classic DOS games and legacy utilities."},
+    {"name": "mousepad", "bin": "mousepad", "title": "Mousepad", "cat": "Tools", "flathub_id": "org.xfce.mousepad", "color": "#455A64", "desc": "Clean, lightweight plain-text editor."},
+    {"name": "supertux", "bin": "supertux2", "title": "SuperTux", "cat": "Games", "flathub_id": "org.supertuxproject.SuperTux", "color": "#0277BD", "desc": "Classic 2D jump-and-run platformer inspired by retro arcade games."},
+    {"name": "blender", "bin": "blender", "title": "Blender", "cat": "Graphics", "flathub_id": "org.blender.Blender", "color": "#E65100", "desc": "Open-source 3D modeling, animation, sculpting, and video editing suite."},
+    {"name": "kdenlive", "bin": "kdenlive", "title": "Kdenlive", "cat": "Media", "flathub_id": "org.kde.kdenlive", "color": "#1976D2", "desc": "Non-linear multi-track video editor built for Linux desktops."},
+    {"name": "kicad", "bin": "kicad", "title": "KiCad", "cat": "Tools", "flathub_id": "org.kicad.KiCad", "color": "#1A237E", "desc": "Electronics design automation suite for schematics and PCB layouts."},
+    {"name": "thunderbird", "bin": "thunderbird", "title": "Thunderbird", "cat": "Internet", "flathub_id": "org.mozilla.Thunderbird", "color": "#0D47A1", "desc": "Full-featured desktop email, calendar, and RSS news client."},
+]
+CURATED_BY_NAME = {c["name"]: c for c in CURATED_APPS}
+CURATED_BY_BIN = {c["bin"]: c for c in CURATED_APPS if c.get("bin")}
+
+
+# ==============================================================================
+# [B1.0] STORAGE DETECTION, RELOCATION (APT + FLATPAK) & REPO HELPERS
+# ==============================================================================
+SECONDARY_PROBE = "/opt"
+RELOCATED_DIR = "/opt/.superos_relocated"
 RELOCATED_DB = os.path.join(CONFIG_DIR, "relocated.json")
 
 
@@ -64,8 +98,8 @@ def get_storage_info():
         "flatpak_installed": shutil.which("flatpak") is not None,
     }
     try:
-        if os.path.isdir(SECONDARY_MOUNT) and os.stat(SECONDARY_MOUNT).st_dev != os.stat("/").st_dev:
-            sd_du = shutil.disk_usage(SECONDARY_MOUNT)
+        if os.path.isdir(SECONDARY_PROBE) and os.stat(SECONDARY_PROBE).st_dev != os.stat("/").st_dev:
+            sd_du = shutil.disk_usage(SECONDARY_PROBE)
             info["sd"] = {"label": "SD Card / Secondary", "free": sd_du.free, "total": sd_du.total, "free_fmt": _fmt_bytes(sd_du.free)}
             info["has_sd"] = True
     except Exception:
@@ -153,6 +187,7 @@ def list_repositories():
                 "path": path,
                 "removable": path.startswith("/etc/apt/sources.list.d/"),
                 "preview": " | ".join(lines[:3]),
+                "content": raw,
             })
         except Exception:
             pass
@@ -172,36 +207,8 @@ def list_repositories():
     return {"apt": apt_repos, "flatpak": flatpak_remotes, "flatpak_installed": shutil.which("flatpak") is not None}
 
 
-STORE_NAME = "ChromiumOS Super Store"
-USER_AGENT = "ChromiumOS-Super-Store/0.2.8.2"
-
-CURATED_APPS = [
-    {"name": "steam-installer", "bin": "steam", "title": "Steam", "cat": "Games", "flathub_id": "com.valvesoftware.Steam", "color": "#1B2838", "desc": "PC gaming client with Proton compatibility for Windows games."},
-    {"name": "vlc", "bin": "vlc", "title": "VLC Media Player", "cat": "Media", "flathub_id": "org.videolan.VLC", "color": "#EF6C00", "desc": "Plays local video, audio, DVDs, and network streams with minimal overhead."},
-    {"name": "gimp", "bin": "gimp", "title": "GIMP", "cat": "Graphics", "flathub_id": "org.gimp.GIMP", "color": "#5D4037", "desc": "Full-featured GNU Image Manipulation Program for photo editing and retouching."},
-    {"name": "inkscape", "bin": "inkscape", "title": "Inkscape", "cat": "Graphics", "flathub_id": "org.inkscape.Inkscape", "color": "#37474F", "desc": "Vector graphics editor for SVG icons, logos, diagrams, and print layouts."},
-    {"name": "libreoffice", "bin": "libreoffice", "title": "LibreOffice", "cat": "Office", "flathub_id": "org.libreoffice.LibreOffice", "color": "#2E7D32", "desc": "Complete open-source office suite with Writer, Calc, and Impress."},
-    {"name": "thunar", "bin": "thunar", "title": "Thunar File Manager", "cat": "Tools", "flathub_id": "org.xfce.thunar", "color": "#1565C0", "desc": "Fast file manager with tabs, split view, and ChromeOS MyFiles access."},
-    {"name": "geany", "bin": "geany", "title": "Geany IDE", "cat": "Tools", "flathub_id": "org.geany.Geany", "color": "#00838F", "desc": "Lightweight, snappy code editor and IDE for scripts, C, and Python."},
-    {"name": "audacity", "bin": "audacity", "title": "Audacity", "cat": "Media", "flathub_id": "org.audacityteam.Audacity", "color": "#283593", "desc": "Multi-track audio editor, recorder, and sound mixing utility."},
-    {"name": "firefox-esr", "bin": "firefox-esr", "title": "Firefox ESR", "cat": "Internet", "flathub_id": "org.mozilla.firefox", "color": "#D84315", "desc": "Desktop Mozilla Firefox browser running natively inside ChromiumOS Super."},
-    {"name": "krita", "bin": "krita", "title": "Krita", "cat": "Graphics", "flathub_id": "org.kde.krita", "color": "#6A1B9A", "desc": "Digital painting, concept art, and illustration studio built for artists."},
-    {"name": "filezilla", "bin": "filezilla", "title": "FileZilla", "cat": "Internet", "flathub_id": "org.filezillaproject.Filezilla", "color": "#C62828", "desc": "Fast FTP, FTPS, and SFTP file transfer client with queue management."},
-    {"name": "obs-studio", "bin": "obs", "title": "OBS Studio", "cat": "Media", "flathub_id": "com.obsproject.Studio", "color": "#263238", "desc": "Screen recording and live streaming studio."},
-    {"name": "retroarch", "bin": "retroarch", "title": "RetroArch", "cat": "Games", "flathub_id": "org.libretro.RetroArch", "color": "#455A64", "desc": "Unified frontend for classic retro console emulators and game engines."},
-    {"name": "dosbox", "bin": "dosbox", "title": "DOSBox", "cat": "Games", "flathub_id": "", "color": "#5D4037", "desc": "x86 emulator for classic DOS games and legacy utilities."},
-    {"name": "mousepad", "bin": "mousepad", "title": "Mousepad", "cat": "Tools", "flathub_id": "org.xfce.mousepad", "color": "#455A64", "desc": "Clean, lightweight plain-text editor."},
-    {"name": "supertux", "bin": "supertux2", "title": "SuperTux", "cat": "Games", "flathub_id": "org.supertuxproject.SuperTux", "color": "#0277BD", "desc": "Classic 2D jump-and-run platformer inspired by retro arcade games."},
-    {"name": "blender", "bin": "blender", "title": "Blender", "cat": "Graphics", "flathub_id": "org.blender.Blender", "color": "#E65100", "desc": "Open-source 3D modeling, animation, sculpting, and video editing suite."},
-    {"name": "kdenlive", "bin": "kdenlive", "title": "Kdenlive", "cat": "Media", "flathub_id": "org.kde.kdenlive", "color": "#1976D2", "desc": "Non-linear multi-track video editor built for Linux desktops."},
-    {"name": "kicad", "bin": "kicad", "title": "KiCad", "cat": "Tools", "flathub_id": "org.kicad.KiCad", "color": "#1A237E", "desc": "Electronics design automation suite for schematics and PCB layouts."},
-    {"name": "thunderbird", "bin": "thunderbird", "title": "Thunderbird", "cat": "Internet", "flathub_id": "org.mozilla.Thunderbird", "color": "#0D47A1", "desc": "Full-featured desktop email, calendar, and RSS news client."},
-]
-CURATED_BY_NAME = {c["name"]: c for c in CURATED_APPS}
-CURATED_BY_BIN = {c["bin"]: c for c in CURATED_APPS if c.get("bin")}
-
 # ==============================================================================
-# STORE ICON (SHOPPING BAG + CHROMIUM WHEEL + WHITE 'S')
+# [B2.0] STORE ICON (SVG + PURE-PYTHON PNG RASTERIZER + FALLBACK MONOGRAMS)
 # ==============================================================================
 STORE_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="192" height="192">
   <defs>
@@ -423,7 +430,7 @@ def render_fallback_app_png(name, size=192):
 
 
 # ==============================================================================
-# DEEP LOCAL + APPSTREAM + FLATHUB ICON & SCREENSHOT RESOLVER
+# [B3.0] LOCAL + APPSTREAM + FLATHUB ICON & SCREENSHOT RESOLVER
 # ==============================================================================
 _ICON_INDEX_LOCK = threading.Lock()
 _ICON_INDEX = {"ts": 0.0, "map": {}}
@@ -776,7 +783,7 @@ def get_pkg_screenshots(pkg_name):
 
 
 # ==============================================================================
-# APT BACKGROUND QUEUE (LOCK-SAFE WITH LIVE LOGS & EXIT STATUS)
+# [B4.0] APT / FLATPAK BACKGROUND TASK QUEUE
 # ==============================================================================
 apt_lock = threading.Lock()
 apt_queue = []
@@ -906,7 +913,7 @@ def queue_apt_task(task_name, pkg, steps, update_if_stale=False, post_relocate=N
 
 
 # ==============================================================================
-# HOST OTA UPDATE ENGINE (MULTI-PART VERSIONS & API RATE-LIMIT FALLBACK)
+# [B5.0] HOST OTA UPDATE ENGINE
 # ==============================================================================
 GITHUB_REPO = "CABLE353/ChromiumOS-Super"
 ota_lock = threading.Lock()
@@ -1187,7 +1194,7 @@ def start_ota_update(force=False):
 
 
 # ==============================================================================
-# DESKTOP APP REGISTRY, PACKAGE METADATA & DEBOUNCED LAUNCHER
+# [B6.0] DESKTOP APP REGISTRY, PACKAGE METADATA & DEBOUNCED LAUNCHER
 # ==============================================================================
 _APP_CACHE = {"ts": 0.0, "apps": [], "by_id": {}}
 _LAUNCH_LOCK = threading.Lock()
@@ -1490,7 +1497,7 @@ def launch_application(app):
 
 
 # ==============================================================================
-# HTML TEMPLATES (CLASSIC PLAY LAYOUT IN CHROMIUM WEBSITE BLUE PALETTE)
+# [B7.0] FRONTEND TEMPLATES (SW_JS, STORE_HTML, PIN & LAUNCH STUBS)
 # ==============================================================================
 SW_JS = """
 self.addEventListener('install', (e) => self.skipWaiting());
@@ -1509,6 +1516,7 @@ STORE_HTML = r"""<!DOCTYPE html>
 <link rel="icon" type="image/png" href="/store-icon.png">
 <link rel="manifest" href="/manifest.json">
 <meta name="theme-color" content="#1A73E8">
+<!-- [B7.1] CSS STYLES -->
 <style>
   :root {
     --chr-primary: #1A73E8;
@@ -1815,6 +1823,7 @@ STORE_HTML = r"""<!DOCTYPE html>
 </head>
 <body>
 
+<!-- [B7.2] TOPBAR, LEFT RAIL & HTML SHELL -->
 <div class="topbar">
   <div class="brand" onclick="goHome()">
     <img src="/store-icon.png" alt="Store">
@@ -1884,6 +1893,7 @@ STORE_HTML = r"""<!DOCTYPE html>
 </div>
 
 <script>
+// [B7.3] JS STATE, NAVIGATION & MAIN VIEWS
 const HERO_CANDIDATES = [
   { pkg: "steam-installer", kicker: "Featured Spotlight • Gaming", title: "PC Gaming with Steam & Proton", color: "#1B2838" },
   { pkg: "vlc", kicker: "Editor's Pick • Media", title: "VLC Media Player", color: "#E65100" },
@@ -2335,13 +2345,25 @@ function render() {
             <input id="apt-key" placeholder="Optional GPG Key URL (.gpg/.asc)" style="padding:8px;border:1px solid #DADCE0;width:240px;">
             <button class="btn btn-play" onclick="addAptRepo()">Add APT Repo</button>
           </div>
-          ${(data.apt || []).map(r => `
-            <div class="pkg-row">
-              <div style="min-width:0;padding-right:12px;">
-                <b>${esc(r.file)}</b>
-                <div style="font-size:11px;color:#5F6368;font-family:monospace;word-break:break-all;">${esc(r.preview)}</div>
+          ${(data.apt || []).map((r, idx) => `
+            <div class="pkg-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                <div style="min-width:0;">
+                  <b>${esc(r.file)}</b>
+                  <div style="font-size:11px;color:#5F6368;font-family:monospace;word-break:break-all;">${esc(r.preview)}</div>
+                </div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  ${r.removable ? `<button class="btn btn-flat" onclick="toggleEditApt(${idx})">Edit</button><button class="btn btn-danger" onclick="removeAptRepo('${esc(r.file)}')">Remove</button>` : '<span style="font-size:11px;color:#5F6368;">Core</span>'}
+                </div>
               </div>
-              ${r.removable ? `<button class="btn btn-danger" onclick="removeAptRepo('${esc(r.file)}')">Remove</button>` : '<span style="font-size:11px;color:#5F6368;">Core</span>'}
+              ${r.removable ? `
+                <div id="edit-apt-${idx}" style="display:none;gap:8px;flex-direction:column;">
+                  <textarea id="edit-apt-txt-${idx}" rows="3" style="width:100%;font-family:monospace;font-size:12px;padding:8px;border:1px solid #DADCE0;">${esc(r.content || r.preview)}</textarea>
+                  <div style="display:flex;gap:8px;justify-content:flex-end;">
+                    <button class="btn btn-flat" onclick="toggleEditApt(${idx})">Cancel</button>
+                    <button class="btn btn-play" onclick="saveAptRepo('${esc(r.file)}', ${idx})">Save &amp; Update</button>
+                  </div>
+                </div>` : ''}
             </div>
           `).join('')}
         </div>
@@ -2352,10 +2374,20 @@ function render() {
             <input id="fp-url" placeholder="https://dl.flathub.org/repo/flathub.flatpakrepo" style="padding:8px;border:1px solid #DADCE0;flex:1;min-width:280px;">
             <button class="btn btn-play" onclick="addFlatpakRemote()">Add Remote</button>
           </div>
-          ${(data.flatpak || []).length ? data.flatpak.map(r => `
-            <div class="pkg-row">
-              <div><b>${esc(r.name)}</b> <span class="sp-pill">${esc(r.scope)}</span><div style="font-size:11px;color:#5F6368;">${esc(r.url)}</div></div>
-              <button class="btn btn-danger" onclick="removeFlatpakRemote('${esc(r.name)}','${esc(r.flag)}')">Remove</button>
+          ${(data.flatpak || []).length ? data.flatpak.map((r, idx) => `
+            <div class="pkg-row" style="flex-direction:column;align-items:stretch;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                <div><b>${esc(r.name)}</b> <span class="sp-pill">${esc(r.scope)}</span><div style="font-size:11px;color:#5F6368;">${esc(r.url)}</div></div>
+                <div style="display:flex;gap:6px;flex-shrink:0;">
+                  <button class="btn btn-flat" onclick="toggleEditFp(${idx})">Edit</button>
+                  <button class="btn btn-danger" onclick="removeFlatpakRemote('${esc(r.name)}','${esc(r.flag)}')">Remove</button>
+                </div>
+              </div>
+              <div id="edit-fp-${idx}" style="display:none;gap:8px;align-items:center;">
+                <input id="edit-fp-url-${idx}" value="${esc(r.url)}" style="flex:1;padding:7px;border:1px solid #DADCE0;font-size:12px;">
+                <button class="btn btn-flat" onclick="toggleEditFp(${idx})">Cancel</button>
+                <button class="btn btn-play" onclick="saveFlatpakRemote('${esc(r.name)}','${esc(r.flag)}',${idx})">Save</button>
+              </div>
             </div>
           `).join('') : '<div style="font-size:13px;color:#5F6368;">No Flatpak remotes configured yet.</div>'}
         </div>
@@ -2366,6 +2398,7 @@ function render() {
   }
 }
 
+// [B7.4] JS DETAIL PAGE, REPO/MOVE ACTIONS & OTA POLLING
 function appTile(app) {
   return `
     <div class="card">
@@ -2599,6 +2632,18 @@ async function addAptRepo() {
   pollProgress();
 }
 
+function toggleEditApt(idx) {
+  const el = document.getElementById('edit-apt-' + idx);
+  if (el) el.style.display = el.style.display === 'flex' ? 'none' : 'flex';
+}
+
+async function saveAptRepo(file, idx) {
+  const content = document.getElementById('edit-apt-txt-' + idx).value;
+  const res = await fetch('/api/repos/apt/edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file, content }) });
+  if (!res.ok) return alert((await res.json().catch(() => ({}))).error || 'Failed to save repo');
+  pollProgress();
+}
+
 async function removeAptRepo(file) {
   if (!confirm('Remove ' + file + '?')) return;
   await fetch('/api/repos/apt/remove', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ file }) });
@@ -2612,6 +2657,18 @@ async function addFlatpakRemote() {
   };
   const res = await fetch('/api/repos/flatpak/add', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
   if (!res.ok) return alert((await res.json().catch(() => ({}))).error || 'Failed to add Flatpak remote');
+  pollProgress();
+}
+
+function toggleEditFp(idx) {
+  const el = document.getElementById('edit-fp-' + idx);
+  if (el) el.style.display = el.style.display === 'flex' ? 'none' : 'flex';
+}
+
+async function saveFlatpakRemote(name, flag, idx) {
+  const url = document.getElementById('edit-fp-url-' + idx).value;
+  const res = await fetch('/api/repos/flatpak/edit', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, flag, url }) });
+  if (!res.ok) return alert((await res.json().catch(() => ({}))).error || 'Failed to update remote');
   pollProgress();
 }
 
@@ -2871,7 +2928,7 @@ def build_launch_stub(app):
 
 
 # ==============================================================================
-# HTTP REQUEST HANDLER
+# [B8.0] HTTP REQUEST HANDLER
 # ==============================================================================
 class HubHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -2889,6 +2946,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    # --- [B8.1] POST ROUTES (OTA, MOVE, REPOS) ---
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
@@ -2969,6 +3027,21 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
+        if parsed.path == "/api/repos/apt/edit":
+            fname = os.path.basename(str(body_json.get("file", "")).strip())
+            content = str(body_json.get("content", "")).strip()
+            if not fname or not (fname.endswith(".list") or fname.endswith(".sources")) or not content:
+                self._send(400, "application/json", json.dumps({"error": "Invalid source file or empty content."}))
+                return
+            list_path = f"/etc/apt/sources.list.d/{fname}"
+            steps = [
+                (["sudo", "/bin/sh", "-c", f"printf '%s\\n' {shlex.quote(content)} > {shlex.quote(list_path)}"], 5.0, 30.0),
+                (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 30.0, 99.0),
+            ]
+            queue_apt_task(f"Updating APT repo: {fname}", f"editrepo:{fname}", steps)
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
         if parsed.path == "/api/repos/apt/remove":
             fname = os.path.basename(str(body_json.get("file", "")).strip())
             if not fname or not (fname.endswith(".list") or fname.endswith(".sources")):
@@ -2996,6 +3069,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
+        if parsed.path == "/api/repos/flatpak/edit":
+            name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
+            flag = body_json.get("flag", "--system")
+            url = str(body_json.get("url", "")).strip()
+            if flag not in ("--system", "--user") or not name or not url.startswith("http"):
+                self._send(400, "application/json", json.dumps({"error": "Provide a valid remote name and URL."}))
+                return
+            cmd = (["sudo"] if flag == "--system" else []) + ["flatpak", "remote-modify", flag, name, f"--url={url}"]
+            queue_apt_task(f"Updating Flatpak remote: {name}", f"editfp:{name}", [(cmd, 10.0, 99.0)])
+            self._send(200, "application/json", json.dumps({"ok": True}))
+            return
+
         if parsed.path == "/api/repos/flatpak/remove":
             name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
             flag = body_json.get("flag", "--system")
@@ -3009,6 +3094,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         self._send(404, "text/plain", "Not Found")
 
+    # --- [B8.2] GET ROUTES (ASSETS & PER-APP SHELF PWA BRIDGE) ---
     def do_GET(self):
         host_header = self.headers.get("Host", "")
         req_port = 8765
@@ -3031,7 +3117,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "image/png", get_store_icon_png(), cache="public, max-age=86400")
             return
 
-        # PORTS 18001..18999: PER-APP SHELF PWA BRIDGE
         if 18001 <= req_port <= 18999:
             app_id = qs.get("app", [None])[0]
             app = get_app_by_id(app_id) if app_id else None
@@ -3072,7 +3157,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(404, "text/plain", "Not Found")
             return
 
-        # PORT 8765: CHROMIUMOS SUPER STORE
+        # --- [B8.3] GET ROUTES (STORE UI & JSON API) ---
         if parsed.path in ("/", "/index.html"):
             self._send(200, "text/html; charset=utf-8", STORE_HTML)
             return
@@ -3275,6 +3360,9 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self._send(404, "text/plain", "Not Found")
 
 
+# ==============================================================================
+# [B9.0] SERVER ENTRYPOINT
+# ==============================================================================
 class ThreadedHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
