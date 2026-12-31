@@ -3288,17 +3288,18 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
                 steps = [(cmd, 2.0, 84.0 if target == "sd" else 99.0)]
                 if target == "sd" and get_storage_info()["has_sd"]:
-                    reloc_script = (
-                        f"python3 -c 'import importlib.util, subprocess; "
-                        f"spec=importlib.util.spec_from_file_location(\"sb\",\"/usr/local/bin/super-bridge.py\"); "
-                        f"m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
-                        f"dirs=m._find_relocatable_dirs({pkg!r}); "
-                        f"[subprocess.run(c, check=True) for c,_,_ in m.build_relocate_steps({pkg!r}, \"sd\")]; "
-                        f"db=m._load_relocated_db(); "
-                        f"(db.__setitem__({pkg!r}, dirs) if dirs else None); "
-                        f"m._save_relocated_db(db)'"
+                    reloc_code = (
+                        "import importlib.util, subprocess, sys; "
+                        "pkg = sys.argv[1]; "
+                        "spec = importlib.util.spec_from_file_location('sb', '/usr/local/bin/super-bridge.py'); "
+                        "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+                        "dirs = m._find_relocatable_dirs(pkg); "
+                        "[subprocess.run(c, check=True) for c, _, _ in m.build_relocate_steps(pkg, 'sd')]; "
+                        "db = m._load_relocated_db(); "
+                        "(db.__setitem__(pkg, dirs) if dirs else None); "
+                        "m._save_relocated_db(db)"
                     )
-                    steps.append((["/bin/sh", "-c", reloc_script], 85.0, 99.0))
+                    steps.append((["python3", "-c", reloc_code, pkg], 85.0, 99.0))
                 queue_apt_task(f"Installing {pkg} ({target.upper()})", pkg, steps, update_if_stale=True)
             self._send(200, "application/json", json.dumps({"queued": pkg, "target": target}))
             return
