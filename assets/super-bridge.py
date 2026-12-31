@@ -33,6 +33,144 @@ CONFIG_DIR = "/home/chronos/.config/chromiumos-super"
 ICON_CACHE_DIR = os.path.join(CONFIG_DIR, "icon_cache")
 os.makedirs(ICON_CACHE_DIR, exist_ok=True)
 
+SECONDARY_MOUNT = "/run/superos-storage"
+SECONDARY_APPS = os.path.join(SECONDARY_MOUNT, "superos_apps")
+RELOCATED_DIR = os.path.join(SECONDARY_APPS, "relocated")
+RELOCATED_DB = os.path.join(CONFIG_DIR, "relocated.json")
+
+
+def _load_relocated_db():
+    try:
+        with open(RELOCATED_DB, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def _save_relocated_db(db):
+    try:
+        with open(RELOCATED_DB, "w", encoding="utf-8") as f:
+            json.dump(db, f, indent=2)
+    except Exception:
+        pass
+
+
+def get_storage_info():
+    root_du = shutil.disk_usage("/")
+    info = {
+        "main": {"label": "Main Storage (eMMC)", "free": root_du.free, "total": root_du.total, "free_fmt": _fmt_bytes(root_du.free)},
+        "sd": None,
+        "has_sd": False,
+        "flatpak_installed": shutil.which("flatpak") is not None,
+    }
+    try:
+        if os.path.isdir(SECONDARY_MOUNT) and os.stat(SECONDARY_MOUNT).st_dev != os.stat("/").st_dev:
+            sd_du = shutil.disk_usage(SECONDARY_MOUNT)
+            info["sd"] = {"label": "SD Card / Secondary", "free": sd_du.free, "total": sd_du.total, "free_fmt": _fmt_bytes(sd_du.free)}
+            info["has_sd"] = True
+    except Exception:
+        pass
+    return info
+
+
+def get_app_storage_location(pkg="", desktop_file=""):
+    if desktop_file:
+        if "/var/lib/flatpak/" in desktop_file:
+            return "sd" if get_storage_info()["has_sd"] else "main"
+        if "/.local/share/flatpak/" in desktop_file:
+            return "main"
+    if pkg and pkg in _load_relocated_db():
+        return "sd"
+    return "main"
+
+
+def _find_relocatable_dirs(pkg):
+    """Find safe, app-specific heavy directories owned by a Debian package."""
+    try:
+        res = subprocess.run(["dpkg", "-L", pkg], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            return []
+    except Exception:
+        return []
+    base_pkg = re.sub(r"(\-installer|\-esr|\-bin|\-common|\-data)$", "", pkg.lower())
+    prefixes = (f"/usr/share/{pkg}", f"/usr/lib/{pkg}", f"/opt/{pkg}", f"/usr/share/games/{pkg}")
+    if base_pkg and base_pkg != pkg.lower():
+        prefixes += (f"/usr/share/{base_pkg}", f"/usr/lib/{base_pkg}", f"/opt/{base_pkg}")
+    found = []
+    for line in res.stdout.splitlines():
+        p = line.strip()
+        if p in prefixes and os.path.isdir(p) and not os.path.islink(p):
+            found.append(p)
+    return sorted(set(found))
+
+
+def build_relocate_steps(pkg, target):
+    """Return shell steps to move an APT package's heavy dirs to/from the SD card."""
+    safe_pkg = re.sub(r"[^a-zA-Z0-9._+-]", "_", pkg)
+    if target == "sd":
+        dirs = _find_relocatable_dirs(pkg)
+        if not dirs:
+            return []
+        cmds = [f"mkdir -p {shlex.quote(os.path.join(RELOCATED_DIR, safe_pkg))}"]
+        for d in dirs:
+            dst = os.path.join(RELOCATED_DIR, safe_pkg, d.lstrip("/"))
+            cmds.append(
+                f"mkdir -p {shlex.quote(os.path.dirname(dst))} && "
+                f"cp -a {shlex.quote(d)} {shlex.quote(dst)} && "
+                f"rm -rf {shlex.quote(d)} && "
+                f"ln -s {shlex.quote(dst)} {shlex.quote(d)}"
+            )
+        script = " && ".join(cmds)
+        return [(["sudo", "/bin/sh", "-c", script], 85.0, 99.0)]
+    else:
+        db = _load_relocated_db()
+        dirs = db.get(pkg, [])
+        if not dirs:
+            return []
+        cmds = []
+        for d in dirs:
+            src = os.path.join(RELOCATED_DIR, safe_pkg, d.lstrip("/"))
+            cmds.append(
+                f"if [ -L {shlex.quote(d)} ] && [ -d {shlex.quote(src)} ]; then "
+                f"rm -f {shlex.quote(d)} && cp -a {shlex.quote(src)} {shlex.quote(d)} && rm -rf {shlex.quote(src)}; fi"
+            )
+        cmds.append(f"rm -rf {shlex.quote(os.path.join(RELOCATED_DIR, safe_pkg))}")
+        return [(["sudo", "/bin/sh", "-c", " && ".join(cmds)], 10.0, 99.0)]
+
+
+def list_repositories():
+    apt_repos = []
+    for path in ["/etc/apt/sources.list"] + sorted(glob.glob("/etc/apt/sources.list.d/*.list")) + sorted(glob.glob("/etc/apt/sources.list.d/*.sources")):
+        if not os.path.isfile(path):
+            continue
+        try:
+            raw = open(path, "r", encoding="utf-8", errors="ignore").read().strip()
+            lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+            if not lines:
+                continue
+            apt_repos.append({
+                "file": os.path.basename(path),
+                "path": path,
+                "removable": path.startswith("/etc/apt/sources.list.d/"),
+                "preview": " | ".join(lines[:3]),
+            })
+        except Exception:
+            pass
+
+    flatpak_remotes = []
+    if shutil.which("flatpak"):
+        for scope_flag, scope_name in (("--system", "System (SD)" if get_storage_info()["has_sd"] else "System"), ("--user", "User (Main)")):
+            try:
+                res = subprocess.run(["flatpak", "remotes", scope_flag, "--columns=name,url"], capture_output=True, text=True, timeout=5)
+                if res.returncode == 0:
+                    for ln in res.stdout.splitlines():
+                        parts = ln.split("\t")
+                        if len(parts) >= 2 and parts[0].strip():
+                            flatpak_remotes.append({"name": parts[0].strip(), "url": parts[1].strip(), "scope": scope_name, "flag": scope_flag})
+            except Exception:
+                pass
+    return {"apt": apt_repos, "flatpak": flatpak_remotes, "flatpak_installed": shutil.which("flatpak") is not None}
+
 STORE_NAME = "ChromiumOS Super Store"
 USER_AGENT = "ChromiumOS-Super-Store/0.2.8.2"
 
@@ -1163,9 +1301,15 @@ def get_installed_apps(force=False):
     by_id = {}
     for pattern in search_globs:
         for path in glob.glob(pattern):
+            if not os.path.exists(path):
+                continue
             entry = parse_desktop_file(path)
-            if entry:
-                by_id[entry["id"]] = entry
+            if not entry:
+                continue
+            bin_cmd = entry.get("binary", "")
+            if bin_cmd and not (os.path.isabs(bin_cmd) and os.path.exists(bin_cmd)) and not shutil.which(bin_cmd):
+                continue
+            by_id[entry["id"]] = entry
 
     apps = sorted(by_id.values(), key=lambda x: x["name"].lower())
     _APP_CACHE["ts"] = now
@@ -1366,7 +1510,7 @@ STORE_HTML = r"""<!DOCTYPE html>
     --muted: #5F6368;
     --divider: #DADCE0;
   }
-  * { box-sizing: border-box; }
+- { box-sizing: border-box; }
   body {
     margin: 0;
     background: var(--canvas);
