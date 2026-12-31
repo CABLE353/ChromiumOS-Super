@@ -253,6 +253,44 @@ for tool in sommelier super super-bridge.py superos-audio-feeder.py superos-fix-
         chmod 0755 "$CHROOT_DIR/usr/local/bin/$tool"
     fi
 done
+
+# ==============================================================================
+# [R6.1] BUILD SOMMELIER FROM SOURCE (SPARSE CHECKOUT INSIDE CHROOT)
+# ==============================================================================
+if [ ! -x "$CHROOT_DIR/usr/local/bin/sommelier" ]; then
+    echo "[R6.1] Building sommelier from chromiumos/platform2 inside chroot..."
+    SOMMELIER_BUILD_DEPS="git build-essential meson ninja-build pkg-config python3-jinja2 \
+        libwayland-dev libwayland-bin libgbm-dev libdrm-dev libpixman-1-dev \
+        libxkbcommon-dev libxcb1-dev libxcb-composite0-dev libxcb-shape0-dev \
+        libxcb-xfixes0-dev libsystemd-dev"
+
+    chroot "$CHROOT_DIR" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UTF-8 \
+        apt-get install -y --no-install-recommends $SOMMELIER_BUILD_DEPS
+
+    chroot "$CHROOT_DIR" /bin/bash -e -c '
+        rm -rf /tmp/platform2
+        git clone --depth=1 --filter=blob:none --sparse \
+            https://chromium.googlesource.com/chromiumos/platform2 /tmp/platform2
+        cd /tmp/platform2
+        git sparse-checkout set vm_tools/sommelier
+        cd vm_tools/sommelier
+        meson setup build -Dwith_tests=false -Dxwayland_path=/usr/bin/Xwayland
+        meson compile -C build
+        meson install -C build
+        rm -rf /tmp/platform2
+    '
+
+    # Strip build-only dependencies so the final rootfs tarball stays lean
+    chroot "$CHROOT_DIR" env DEBIAN_FRONTEND=noninteractive \
+        apt-get purge -y --auto-remove $SOMMELIER_BUILD_DEPS || true
+    chroot "$CHROOT_DIR" apt-get clean || true
+
+    if [ ! -x "$CHROOT_DIR/usr/local/bin/sommelier" ]; then
+        echo "ERROR: sommelier failed to build/install into /usr/local/bin/sommelier"
+        exit 1
+    fi
+fi
+
 # ==============================================================================
 # [R7.0] SCRUB DEVICE NODES, COMPRESS ARCHIVE & GENERATE SHA256
 # ==============================================================================
