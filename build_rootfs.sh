@@ -286,6 +286,16 @@ if [ ! -x "$CHROOT_DIR/usr/local/bin/sommelier" ]; then
     # Strip build-only dependencies so the final rootfs tarball stays lean
     chroot "$CHROOT_DIR" env DEBIAN_FRONTEND=noninteractive \
         apt-get purge -y --auto-remove $SOMMELIER_BUILD_DEPS || true
+        echo "[R6.1] Verifying sommelier shared libraries & rsvg-convert..."
+if chroot "$CHROOT_DIR" ldd /usr/local/bin/sommelier | grep -q "not found"; then
+    chroot "$CHROOT_DIR" ldd /usr/local/bin/sommelier | grep "not found"
+    echo "ERROR: sommelier has missing shared libraries!"
+    exit 1
+fi
+if [ ! -x "$CHROOT_DIR/usr/bin/rsvg-convert" ]; then
+    echo "ERROR: rsvg-convert (librsvg2-bin) is missing!"
+    exit 1
+fi
     chroot "$CHROOT_DIR" apt-get clean || true
 
     if [ ! -x "$CHROOT_DIR/usr/local/bin/sommelier" ]; then
