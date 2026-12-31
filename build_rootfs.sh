@@ -83,6 +83,7 @@ add_host_gid() {
 add_host_gid 18  cros-audio
 add_host_gid 600 cros-cras
 add_host_gid 601 cros-wayland
+add_host_gid 402 cros-serial
 
 mkdir -p "$CHROOT_DIR/etc/sudoers.d"
 echo "chronos ALL=(ALL) NOPASSWD: ALL" > "$CHROOT_DIR/etc/sudoers.d/chronos"
@@ -129,7 +130,8 @@ chroot "$CHROOT_DIR" env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 LANG=C.UT
     pulseaudio pulseaudio-utils vlc qtwayland5 bubblewrap \
     libgl1-mesa-dri libgl1-mesa-dri:i386 mesa-vulkan-drivers mesa-vulkan-drivers:i386 mesa-utils \
     libgl1 libgl1:i386 libegl1 libegl1:i386 libgbm1 libgbm1:i386 libc6:i386 \
-    libasound2:i386 libasound2-plugins:i386 libpulse0:i386 libdbus-1-3:i386 libudev1:i386
+    libasound2:i386 libasound2-plugins:i386 libpulse0:i386 libdbus-1-3:i386 libudev1:i386 \
+    hicolor-icon-theme adwaita-icon-theme librsvg2-common desktop-file-utils xdg-utils
 
 chroot "$CHROOT_DIR" apt-get clean || true
 
@@ -245,6 +247,12 @@ cp "$ASSETS_DIR/super" "$CHROOT_DIR/usr/local/bin/super"
 chmod 0755 "$CHROOT_DIR/usr/local/bin/super"
 cp "$ASSETS_DIR/update-superos" "$CHROOT_DIR/usr/local/bin/update-superos"
 chmod 0755 "$CHROOT_DIR/usr/local/bin/update-superos"
+for tool in sommelier super super-bridge.py superos-audio-feeder.py superos-fix-bwrap update-superos; do
+    if [ -f "$ASSETS_DIR/$tool" ]; then
+        cp "$ASSETS_DIR/$tool" "$CHROOT_DIR/usr/local/bin/$tool"
+        chmod 0755 "$CHROOT_DIR/usr/local/bin/$tool"
+    fi
+done
 # ==============================================================================
 # [R7.0] SCRUB DEVICE NODES, COMPRESS ARCHIVE & GENERATE SHA256
 # ==============================================================================
