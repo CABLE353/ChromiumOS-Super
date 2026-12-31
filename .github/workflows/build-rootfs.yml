@@ -17,12 +17,17 @@ jobs:
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
-
+      
       - name: Install host build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y debootstrap pigz
 
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y mmdebstrap debian-archive-keyring pigz
+          
       - name: Build SuperOS Debian Rootfs
         run: |
           chmod +x build_rootfs.sh
