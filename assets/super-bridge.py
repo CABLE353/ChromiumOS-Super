@@ -337,6 +337,15 @@ _SCREENSHOT_CACHE = {}
 _ICON_EXT_RANK = {".png": 3, ".svg": 2, ".ico": 1, ".xpm": 0}
 
 
+def invalidate_icon_and_app_caches(clear_remote_misses=False):
+    with _ICON_INDEX_LOCK:
+        _ICON_INDEX["ts"] = 0.0
+    if clear_remote_misses:
+        with _REMOTE_LOCK:
+            _REMOTE_MISS.clear()
+    _APP_CACHE["ts"] = 0.0
+
+
 def _detect_image_mime(data):
     if data.startswith(b"\x89PNG"):
         return "image/png", ".png"
@@ -689,9 +698,31 @@ install_progress = {
     "done": True,
     "status": "idle",
     "pkg": "",
+    "app_id": "",
+    "action": "",
     "queued": [],
+    "queued_items": [],
     "logs": [],
+    "completed_seq": 0,
+    "last_done_pkg": "",
+    "last_done_app_id": "",
+    "last_done_action": "",
+    "last_done_status": "",
+    "last_done_task": "",
 }
+
+
+def _progress_snapshot_unlocked():
+    payload = dict(install_progress)
+    payload["queued"] = list(install_progress["queued"])
+    payload["queued_items"] = [dict(q) for q in install_progress["queued_items"]]
+    payload["logs"] = list(install_progress["logs"])
+    return payload
+
+
+def get_progress_snapshot():
+    with apt_lock:
+        return _progress_snapshot_unlocked()
 
 
 def _append_log(line):
@@ -700,8 +731,8 @@ def _append_log(line):
         return
     with apt_lock:
         install_progress["logs"].append(line)
-        if len(install_progress["logs"]) > 40:
-            install_progress["logs"] = install_progress["logs"][-40:]
+        if len(install_progress["logs"]) > 60:
+            install_progress["logs"] = install_progress["logs"][-60:]
 
 
 def _apt_cache_stale():
@@ -732,11 +763,30 @@ def _run_step(cmd, scale_start=0.0, scale_end=100.0):
                 _append_log(parts[3].strip())
         elif line.startswith("dlstatus:"):
             parts = line.split(":")
+            if len(parts) >= 3:
+                try:
+                    raw_pct = float(parts[2])
+                    dl_end = scale_start + (scale_end - scale_start) * 0.45
+                    mapped = scale_start + (raw_pct / 100.0) * (dl_end - scale_start)
+                    with apt_lock:
+                        cur = float(install_progress["pct"].rstrip("%") or 0.0)
+                        if mapped > cur:
+                            install_progress["pct"] = f"{mapped:.1f}%"
+                except Exception:
+                    pass
             if len(parts) >= 4:
                 _append_log(parts[3].strip())
         else:
             _append_log(line)
     return proc.wait()
+
+
+def _sync_queue_fields_unlocked():
+    install_progress["queued"] = [q["pkg"] for q in apt_queue]
+    install_progress["queued_items"] = [
+        {"pkg": q["pkg"], "app_id": q.get("app_id", ""), "action": q.get("action", ""), "task": q["task"]}
+        for q in apt_queue
+    ]
 
 
 def apt_worker():
@@ -751,11 +801,13 @@ def apt_worker():
                     "done": False,
                     "status": "running",
                     "pkg": item["pkg"],
-                    "queued": [q["pkg"] for q in apt_queue],
+                    "app_id": item.get("app_id", ""),
+                    "action": item.get("action", ""),
                     "logs": [f"==> {item['task']}"],
                 })
+                _sync_queue_fields_unlocked()
         if not item:
-            time.sleep(0.4)
+            time.sleep(0.2)
             continue
 
         rc = 0
@@ -774,30 +826,48 @@ def apt_worker():
             _append_log(f"ERROR: {e}")
             rc = 1
 
+        # Refresh desktop app and icon indexes before advertising completion
+        try:
+            invalidate_icon_and_app_caches(clear_remote_misses=True)
+            get_installed_apps(force=True)
+        except Exception:
+            pass
+
         with apt_lock:
+            final_status = "ok" if rc == 0 else "error"
             install_progress["pct"] = "100.0%" if rc == 0 else install_progress["pct"]
             install_progress["done"] = True
-            install_progress["status"] = "ok" if rc == 0 else "error"
-            install_progress["queued"] = [q["pkg"] for q in apt_queue]
-            install_progress["logs"].append(f"[!] Task failed with exit code {rc}" if rc != 0 else "[+] Completed successfully.")
+            install_progress["status"] = final_status
+            install_progress["completed_seq"] = int(install_progress.get("completed_seq", 0)) + 1
+            install_progress["last_done_pkg"] = item["pkg"]
+            install_progress["last_done_app_id"] = item.get("app_id", "")
+            install_progress["last_done_action"] = item.get("action", "")
+            install_progress["last_done_status"] = final_status
+            install_progress["last_done_task"] = item["task"]
+            _sync_queue_fields_unlocked()
+            install_progress["logs"].append(
+                f"[!] Task failed with exit code {rc}" if rc != 0 else "[+] Completed successfully."
+            )
 
 
 threading.Thread(target=apt_worker, daemon=True).start()
 
 
-def queue_apt_task(task_name, pkg, steps, update_if_stale=False, post_relocate=None):
+def queue_apt_task(task_name, pkg, steps, update_if_stale=False, post_relocate=None, action="repo", app_id=""):
     with apt_lock:
         if (not install_progress["done"] and install_progress.get("pkg") == pkg) or any(q["pkg"] == pkg for q in apt_queue):
-            return False
+            return False, _progress_snapshot_unlocked()
         apt_queue.append({
             "task": task_name,
             "pkg": pkg,
+            "app_id": app_id or "",
+            "action": action or "repo",
             "steps": steps,
             "update_if_stale": update_if_stale,
             "post_relocate": post_relocate,
         })
-        install_progress["queued"] = [q["pkg"] for q in apt_queue]
-        return True
+        _sync_queue_fields_unlocked()
+        return True, _progress_snapshot_unlocked()
 
 
 # ==============================================================================
@@ -1194,6 +1264,9 @@ def parse_desktop_file(filepath):
 
 def get_installed_apps(force=False):
     now = time.monotonic()
+    if force:
+        with _ICON_INDEX_LOCK:
+            _ICON_INDEX["ts"] = 0.0
     if not force and (now - _APP_CACHE["ts"]) < 3.0 and _APP_CACHE["apps"]:
         return _APP_CACHE["apps"]
 
@@ -1227,6 +1300,38 @@ def get_installed_apps(force=False):
 def get_app_by_id(app_id):
     get_installed_apps()
     return _APP_CACHE["by_id"].get(app_id)
+
+
+def find_installed_app_for_pkg(pkg_name, apps=None):
+    if not pkg_name:
+        return None
+    if apps is None:
+        apps = get_installed_apps(force=True)
+    nl = pkg_name.strip().lower()
+    cur = CURATED_BY_NAME.get(nl)
+    target_bin = (cur.get("bin") if cur else nl).lower()
+    title_low = (cur.get("title") if cur else "").lower()
+    base_name = re.sub(r"(\-installer|\-esr|\-bin|\-gtk|\-qt)$", "", nl)
+
+    for a in apps:
+        abin = os.path.basename(a["binary"]).lower()
+        aid = a["id"].lower()
+        aname = a["name"].lower()
+        if abin in (nl, target_bin, base_name) or aid in (nl, target_bin, base_name) or (title_low and aname == title_low):
+            return a
+
+    # Fallback: check if dpkg owns a .desktop file for this package
+    try:
+        res = subprocess.run(["dpkg-query", "-L", "--", pkg_name.strip()], capture_output=True, text=True, timeout=4)
+        if res.returncode == 0:
+            by_desktop = {a.get("desktop_file"): a for a in apps if a.get("desktop_file")}
+            for line in res.stdout.splitlines():
+                ln = line.strip()
+                if ln.endswith(".desktop") and ln in by_desktop:
+                    return by_desktop[ln]
+    except Exception:
+        pass
+    return None
 
 
 def resolve_debian_package(app):
@@ -1290,12 +1395,16 @@ def _parse_deb_stanza(text):
 
 
 def get_package_details(pkg_name="", app_id=""):
-    app = get_app_by_id(app_id) if app_id else None
+    apps = get_installed_apps(force=True)
+    app = _APP_CACHE["by_id"].get(app_id) if app_id else None
     resolved_pkg = pkg_name.strip()
     if app and not resolved_pkg:
         resolved_pkg = resolve_debian_package(app)
+    elif not app and resolved_pkg:
+        app = find_installed_app_for_pkg(resolved_pkg, apps=apps)
 
     meta = {}
+    pkg_installed = app is not None
     if resolved_pkg:
         for cmd in (["apt-cache", "show", "--", resolved_pkg], ["dpkg-query", "-s", "--", resolved_pkg]):
             try:
@@ -1304,6 +1413,13 @@ def get_package_details(pkg_name="", app_id=""):
                     meta = _parse_deb_stanza(res.stdout)
                     if meta.get("Package") or meta.get("Version"):
                         break
+            except Exception:
+                pass
+        if not pkg_installed:
+            try:
+                chk = subprocess.run(["dpkg-query", "-W", "-f=${Status}", "--", resolved_pkg], capture_output=True, text=True, timeout=3)
+                if chk.returncode == 0 and "install ok installed" in chk.stdout:
+                    pkg_installed = True
             except Exception:
                 pass
 
@@ -1330,7 +1446,7 @@ def get_package_details(pkg_name="", app_id=""):
         "summary": (app["comment"] if app and app.get("comment") else "") or meta.get("summary") or (cur["desc"] if cur else "Debian software package."),
         "description": meta.get("description") or (cur["desc"] if cur else ""),
         "depends": meta.get("Depends", ""),
-        "installed": app is not None,
+        "installed": pkg_installed,
         "app_id": app["id"] if app else None,
         "port": app["port"] if app else None,
         "exec_cmd": ("super " + " ".join(app["exec_tokens"])) if app else "",
@@ -1514,9 +1630,12 @@ STORE_HTML = r"""<!DOCTYPE html>
   .content { flex: 1; overflow-y: auto; padding: 20px 28px 90px 28px; }
   .content.detail-mode { padding: 0 0 90px 0; background: #fff; }
 
+  .hero-shell {
+    background: #fff; border-radius: 2px; box-shadow: 0 1px 3px rgba(0,0,0,0.16);
+    overflow: hidden; margin-bottom: 12px;
+  }
   .hero {
-    display: flex; align-items: stretch; background: #fff; border-radius: 2px;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.16); overflow: hidden; margin-bottom: 12px; min-height: 172px;
+    display: flex; align-items: stretch; min-height: 172px;
   }
   .hero-art {
     width: 280px; flex-shrink: 0; display: flex; align-items: center; justify-content: center;
@@ -1546,11 +1665,14 @@ STORE_HTML = r"""<!DOCTYPE html>
   .more-btn:hover { background: var(--chr-primary-dark); }
 
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(174px, 1fr)); gap: 12px; }
+  .card-wrap {
+    display: flex; flex-direction: column;
+  }
   .card {
     background: var(--card); border-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,0.14);
-    padding: 13px; display: flex; flex-direction: column; transition: box-shadow 0.15s;
+    padding: 13px; display: flex; flex-direction: column; flex: 1; transition: box-shadow 0.15s;
   }
-  .card:hover { box-shadow: 0 3px 8px rgba(0,0,0,0.2); }
+  .card-wrap:hover .card { box-shadow: 0 3px 8px rgba(0,0,0,0.2); }
   .card-click { cursor: pointer; display: flex; flex-direction: column; flex: 1; }
   .card-icon-wrap { display: flex; justify-content: center; align-items: center; height: 78px; margin-bottom: 10px; }
   .card-icon { width: 64px; height: 64px; object-fit: contain; }
@@ -1559,8 +1681,9 @@ STORE_HTML = r"""<!DOCTYPE html>
   .card-actions { display: flex; gap: 6px; margin-top: auto; }
 
   .list-stack { display: flex; flex-direction: column; background: #fff; border-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,0.14); overflow: hidden; }
-  .list-row { display: flex; align-items: center; gap: 16px; padding: 12px 18px; border-bottom: 1px solid #ECEFF1; transition: background 0.12s; }
-  .list-row:last-child { border-bottom: none; }
+  .list-row-wrap { border-bottom: 1px solid #ECEFF1; }
+  .list-row-wrap:last-child { border-bottom: none; }
+  .list-row { display: flex; align-items: center; gap: 16px; padding: 12px 18px; transition: background 0.12s; }
   .list-row:hover { background: #F8F9FA; }
   .row-click { display: flex; align-items: center; gap: 16px; flex: 1; min-width: 0; cursor: pointer; }
   .row-icon { width: 48px; height: 48px; object-fit: contain; flex-shrink: 0; }
@@ -1569,6 +1692,68 @@ STORE_HTML = r"""<!DOCTYPE html>
   .row-meta { font-size: 12px; color: var(--chr-primary); font-weight: 500; margin: 1px 0; }
   .row-desc { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .row-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+  /* Classic Play Store Inline Progress Bar (directly beneath app blocks) */
+  .app-prog-under {
+    display: none;
+    background: #F8F9FA;
+    border-top: 1px solid #E8EAED;
+    padding: 7px 12px 9px 12px;
+    font-size: 11px;
+    color: #3C4043;
+  }
+  .card-wrap .app-prog-under {
+    margin-top: 2px;
+    border-radius: 0 0 2px 2px;
+    box-shadow: 0 1px 2px rgba(0,0,0,0.14);
+    border-top: 2px solid #D2E3FC;
+  }
+  .list-row-wrap .app-prog-under {
+    padding: 6px 18px 10px 82px;
+    background: #FAFBFC;
+  }
+  .hero-shell .app-prog-under {
+    padding: 9px 28px 12px 28px;
+    background: #F8F9FA;
+  }
+  .sp-wrap .app-prog-under {
+    margin: 0 28px 16px 28px;
+    padding: 10px 14px 12px 14px;
+    border: 1px solid #D2E3FC;
+    border-radius: 2px;
+    background: #F8FAFE;
+  }
+  .app-prog-under.active { display: block; }
+  .app-prog-under.error { background: #FCE8E6; border-color: #F28B82; color: #C5221F; }
+  .app-prog-meta {
+    display: flex; justify-content: space-between; align-items: center; gap: 6px;
+    margin-bottom: 5px; line-height: 1.25;
+  }
+  .app-prog-label {
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    font-weight: 500; color: var(--chr-tint-text);
+  }
+  .app-prog-under.error .app-prog-label { color: #C5221F; }
+  .app-prog-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .app-prog-pct { font-weight: 700; color: var(--chr-primary); }
+  .app-prog-under.error .app-prog-pct { color: #C5221F; }
+  .app-prog-log-btn {
+    background: none; border: none; padding: 0; color: var(--muted);
+    font-size: 10px; font-weight: 600; text-transform: uppercase; cursor: pointer;
+  }
+  .app-prog-log-btn:hover { color: var(--chr-primary); text-decoration: underline; }
+  .app-prog-track {
+    width: 100%; height: 4px; background: #D2E3FC; border-radius: 2px; overflow: hidden; position: relative;
+  }
+  .app-prog-fill {
+    height: 100%; width: 0%; background: var(--chr-primary); border-radius: 2px; transition: width 0.25s ease;
+  }
+  .app-prog-fill.indet {
+    position: absolute; top: 0; bottom: 0; width: 38%;
+    animation: ota-slide 1.05s ease-in-out infinite;
+  }
+  .app-prog-under.error .app-prog-track { background: #FAD2CF; }
+  .app-prog-under.error .app-prog-fill { background: var(--chr-red); }
 
   .btn {
     border: none; border-radius: 2px; padding: 7px 14px; font-size: 12px; font-weight: 600;
@@ -1607,7 +1792,7 @@ STORE_HTML = r"""<!DOCTYPE html>
   .sp-pub { font-size: 14px; color: var(--chr-primary); font-weight: 500; margin-bottom: 6px; }
   .sp-badge-line { font-size: 12px; color: var(--muted); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .sp-pill { display: inline-block; border: 1px solid var(--divider); padding: 1px 7px; border-radius: 2px; font-size: 11px; font-weight: 600; color: #3C4043; background: #F8F9FA; }
-  .sp-actions { padding: 4px 28px 20px 28px; display: flex; gap: 12px; flex-wrap: wrap; }
+  .sp-actions { padding: 4px 28px 16px 28px; display: flex; gap: 12px; flex-wrap: wrap; }
   .sp-actions .btn { padding: 11px 22px; font-size: 13px; min-width: 140px; }
   .sp-divider { height: 1px; background: var(--divider); margin: 0 28px; }
   .sp-badges { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; padding: 20px 28px; text-align: center; }
@@ -1647,10 +1832,10 @@ STORE_HTML = r"""<!DOCTYPE html>
   #task-box.error .prog-fill { background: var(--chr-red); }
   .log-box {
     margin-top: 8px; background: #202124; color: #E8EAED; font-family: monospace; font-size: 11px;
-    padding: 8px; max-height: 140px; overflow-y: auto; border-radius: 2px; display: none; white-space: pre-wrap;
+    padding: 8px; max-height: 160px; overflow-y: auto; border-radius: 2px; display: none; white-space: pre-wrap;
   }
 
-  /* Host OTA Update Panel */
+  /* Host OTA & App Updates Progress UI */
   .ota-head { display:flex; justify-content:space-between; align-items:flex-start; gap:16px; flex-wrap:wrap; }
   .ota-pill {
     display:inline-block; font-size:10px; font-weight:700; text-transform:uppercase;
@@ -1664,7 +1849,7 @@ STORE_HTML = r"""<!DOCTYPE html>
   .ota-vers { display:flex; gap:18px; flex-wrap:wrap; margin:14px 0 6px 0; font-size:13px; color:#3C4043; align-items:center; }
   .ota-checked-ts { font-size:11px; color:var(--muted); margin-left:auto; }
   .ota-checking-bar {
-    margin:10px 0 6px 0; padding:10px 12px; background:var(--chr-tint); border-radius:2px;
+    margin:12px 0 6px 0; padding:10px 12px; background:var(--chr-tint); border-radius:2px;
     font-size:12px; color:var(--chr-tint-text); font-weight:500;
   }
   .ota-indet-track { width:100%; height:4px; background:#D2E3FC; border-radius:2px; overflow:hidden; margin-top:8px; position:relative; }
@@ -1773,7 +1958,7 @@ STORE_HTML = r"""<!DOCTYPE html>
     <span id="t-queue"></span>
     <div>
       <button class="btn btn-flat" style="padding:3px 7px;font-size:10px;" onclick="toggleLogs()">Details</button>
-      <button id="t-close" class="btn btn-flat" style="padding:3px 7px;font-size:10px;display:none;" onclick="hideTaskBox()">Dismiss</button>
+      <button id="t-close" class="btn btn-flat" style="padding:3px 7px;font-size:10px;" onclick="hideTaskBox()">Dismiss</button>
     </div>
   </div>
   <div class="log-box" id="t-logs"></div>
@@ -1801,10 +1986,27 @@ let currentCat = "Home";
 let heroIdx = 0;
 let showSystem = false;
 let searchResults = null;
+let lastSearchQuery = "";
 let layoutMode = localStorage.getItem('superos_layout') || 'tiles';
 let detailRoute = null;
 let deferredStorePrompt = null;
-let lastProgressDone = true;
+
+// Icon cache-busting token (refreshed on every page load, view switch, and post-install refresh)
+let iconBust = Date.now();
+
+// APT progress & completion tracking
+let currentProgress = null;
+let seenCompletedSeq = null;
+let taskBoxPinnedOpen = false;
+let dismissedErrorSeq = -1;
+
+// Debian App Updates checking state
+let appUpdatesChecking = false;
+let appUpdatesLastChecked = "";
+let appUpdatesError = "";
+let appUpdateLogsOpen = false;
+
+// Host OTA state
 let otaInfo = null;
 let otaState = { running: false, done: true, status: 'idle', stage: 0, stage_label: 'Ready', pct: 0, target_ver: '', reboot_required: false, logs: [] };
 let otaLogsOpen = false;
@@ -1812,18 +2014,33 @@ let otaChecking = false;
 let otaLastChecked = "";
 let lastAutoCheckTs = 0;
 
+function bumpIconBust() {
+  iconBust = Date.now();
+}
+
+function bustIcon(url) {
+  if (!url) return '';
+  return url + (url.includes('?') ? '&' : '?') + 'v=' + iconBust;
+}
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').catch(() => {});
 }
 if ('launchQueue' in window) {
   window.launchQueue.setConsumer(() => {
     try { window.focus(); } catch (e) {}
+    bumpIconBust();
+    refreshAllData();
     if (!otaState.running) refreshOta(true);
   });
 }
 
 window.addEventListener('pageshow', (e) => {
-  if (e.persisted && !otaState.running) refreshOta(true);
+  if (e.persisted) {
+    bumpIconBust();
+    refreshAllData();
+    if (!otaState.running) refreshOta(true);
+  }
 });
 
 document.addEventListener('visibilitychange', () => {
@@ -1913,6 +2130,7 @@ function parseHash() {
 }
 
 window.addEventListener('hashchange', () => {
+  bumpIconBust();
   detailRoute = parseHash();
   if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
   else render();
@@ -1921,6 +2139,7 @@ window.addEventListener('hashchange', () => {
 function goHome() {
   detailRoute = null;
   searchResults = null;
+  lastSearchQuery = "";
   document.getElementById('search-input').value = '';
   if (location.hash) location.hash = '';
   switchView('discover', 'Home');
@@ -1935,8 +2154,9 @@ function goBackFromDetail() {
 }
 
 async function init() {
+  bumpIconBust();
   refreshOta(true);
-  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
+  await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable(false), pollProgress()]);
   detailRoute = parseHash();
   if (detailRoute) openStorePage(detailRoute.type, detailRoute.id, false);
   else render();
@@ -1965,16 +2185,55 @@ async function refreshFeatured() {
   }
 }
 
-async function refreshUpgradable() {
+async function refreshUpgradable(forceRefresh=false) {
   try {
-    const res = await fetch('/api/upgradable', { cache: 'no-store' });
-    if (!res.ok) return;
+    const url = '/api/upgradable' + (forceRefresh ? '?refresh=1' : '');
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
     const data = await res.json();
     upgradable = data.packages || [];
     hostVersion = data.host_version || 'unknown';
+    appUpdatesError = data.error || "";
+    appUpdatesLastChecked = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
     document.getElementById('host-ver').innerText = hostVersion;
     updateUpdatesBadge();
-  } catch (e) {}
+  } catch (e) {
+    appUpdatesError = 'Could not check Debian package updates.';
+  }
+}
+
+async function checkAppUpdates() {
+  if (appUpdatesChecking) return;
+  appUpdatesChecking = true;
+  appUpdatesError = "";
+  if (currentView === 'updates' && !detailRoute) syncAppUpdatesPanel();
+
+  const minDelay = new Promise(r => setTimeout(r, 450));
+  try {
+    await Promise.all([refreshUpgradable(true), minDelay]);
+  } finally {
+    appUpdatesChecking = false;
+    if (currentView === 'updates' && !detailRoute) syncAppUpdatesPanel();
+  }
+}
+
+async function refreshAllData() {
+  bumpIconBust();
+  const tasks = [refreshApps(), refreshFeatured(), refreshUpgradable(false)];
+  if (searchResults !== null && lastSearchQuery) {
+    tasks.push(
+      fetch('/api/search?q=' + encodeURIComponent(lastSearchQuery), { cache: 'no-store' })
+        .then(r => r.ok ? r.json() : searchResults)
+        .then(data => { searchResults = data; })
+        .catch(() => {})
+    );
+  }
+  await Promise.all(tasks);
+  if (detailRoute) {
+    openStorePage(detailRoute.type, detailRoute.id, false);
+  } else {
+    render();
+  }
 }
 
 async function refreshOta(force=false) {
@@ -2010,18 +2269,25 @@ async function refreshOta(force=false) {
 }
 
 function switchView(view, cat) {
+  bumpIconBust();
   detailRoute = null;
   if (location.hash) history.pushState('', document.title, window.location.pathname + window.location.search);
   currentView = view;
   currentCat = cat || (view === 'discover' ? 'Home' : 'All');
-  if (view !== 'discover') searchResults = null;
+  if (view !== 'discover') {
+    searchResults = null;
+    lastSearchQuery = "";
+  }
   updateNavHighlight(view);
   render();
 }
 
 function onSearchInput() {
   const q = document.getElementById('search-input').value.trim();
-  if (!q) searchResults = null;
+  if (!q) {
+    searchResults = null;
+    lastSearchQuery = "";
+  }
   if (!detailRoute && currentView !== 'updates' && currentView !== 'repos') render();
 }
 
@@ -2029,18 +2295,20 @@ function onSearchKey(e) { if (e.key === 'Enter') triggerSearch(); }
 
 async function triggerSearch() {
   const q = document.getElementById('search-input').value.trim();
-  if (!q) { searchResults = null; render(); return; }
+  if (!q) { searchResults = null; lastSearchQuery = ""; render(); return; }
   if (detailRoute) {
     detailRoute = null;
     history.pushState('', document.title, window.location.pathname + window.location.search);
   }
   if (currentView === 'apps') { render(); return; }
   currentView = 'discover';
+  lastSearchQuery = q;
+  bumpIconBust();
   updateNavHighlight('discover');
   const content = document.getElementById('content');
   content.classList.remove('detail-mode');
   content.innerHTML = '<div class="empty">Searching Debian repositories for "' + esc(q) + '"...</div>';
-  const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+  const res = await fetch('/api/search?q=' + encodeURIComponent(q), { cache: 'no-store' });
   searchResults = await res.json();
   render();
 }
@@ -2050,7 +2318,7 @@ function renderSubbar(tabs, showToggle=true) {
   if ((!tabs || !tabs.length) && !showToggle) { sb.style.display = 'none'; return; }
   sb.style.display = 'flex';
   const strip = (tabs || []).map(t =>
-    `<div class="cat-tab ${currentCat===t?'active':''}" onclick="currentCat='${esc(t)}';searchResults=null;render()">${esc(t)}</div>`
+    `<div class="cat-tab ${currentCat===t?'active':''}" onclick="bumpIconBust();currentCat='${esc(t)}';searchResults=null;lastSearchQuery='';render()">${esc(t)}</div>`
   ).join('');
   sb.innerHTML = `<div class="cat-strip">${strip}</div>${showToggle ? layoutToggleHTML() : ''}`;
 }
@@ -2060,6 +2328,21 @@ function renderCollection(items, isStore=false) {
     return `<div class="list-stack">${items.map(item => isStore ? storeListRow(item) : appListRow(item)).join('')}</div>`;
   }
   return `<div class="grid">${items.map(item => isStore ? storeTile(item) : appTile(item)).join('')}</div>`;
+}
+
+function appProgressSlotHTML(pkg, appId) {
+  return `
+    <div class="app-prog-under" data-prog-pkg="${esc(pkg || '')}" data-prog-app="${esc(appId || '')}">
+      <div class="app-prog-meta">
+        <span class="app-prog-label">Installing…</span>
+        <div class="app-prog-right">
+          <span class="app-prog-pct"></span>
+          <button class="app-prog-log-btn" onclick="openTaskDetails(event)">Details</button>
+        </div>
+      </div>
+      <div class="app-prog-track"><div class="app-prog-fill"></div></div>
+    </div>
+  `;
 }
 
 function render() {
@@ -2083,10 +2366,11 @@ function render() {
             <h2 class="section-title">Search Results</h2>
             <div class="section-sub">${searchResults.length} Debian packages found</div>
           </div>
-          <button class="btn btn-flat" onclick="searchResults=null;document.getElementById('search-input').value='';render()">Back to Store Front</button>
+          <button class="btn btn-flat" onclick="searchResults=null;lastSearchQuery='';document.getElementById('search-input').value='';render()">Back to Store Front</button>
         </div>
         ${searchResults.length ? renderCollection(searchResults, true) : '<div class="empty">No packages matched your search.</div>'}
       `;
+      syncInlineProgressBars();
       return;
     }
 
@@ -2108,19 +2392,22 @@ function render() {
       if (heroSlides.length) {
         const s = heroSlides[heroIdx];
         html += `
-          <div class="hero">
-            <div class="hero-art" style="background:${s.color};" onclick="openPkgPage('${esc(s.pkg)}')">
-              <img src="/api/pkg-icon/${encodeURIComponent(s.pkg)}" alt="">
-            </div>
-            <div class="hero-body">
-              <div class="hero-kicker">${esc(s.kicker)}</div>
-              <h1 class="hero-title" onclick="openPkgPage('${esc(s.pkg)}')">${esc(s.title)}</h1>
-              <p class="hero-desc">${esc(s.desc)}</p>
-              <div style="display:flex;gap:10px;">
-                <button class="btn btn-play" style="padding:10px 22px;" onclick="installPkg('${esc(s.pkg)}')">Install</button>
-                <button class="btn btn-outline" style="padding:10px 18px;" onclick="openPkgPage('${esc(s.pkg)}')">View Page</button>
+          <div class="hero-shell">
+            <div class="hero">
+              <div class="hero-art" style="background:${s.color};" onclick="openPkgPage('${esc(s.pkg)}')">
+                <img src="${bustIcon('/api/pkg-icon/' + encodeURIComponent(s.pkg))}" alt="">
+              </div>
+              <div class="hero-body">
+                <div class="hero-kicker">${esc(s.kicker)}</div>
+                <h1 class="hero-title" onclick="openPkgPage('${esc(s.pkg)}')">${esc(s.title)}</h1>
+                <p class="hero-desc">${esc(s.desc)}</p>
+                <div style="display:flex;gap:10px;">
+                  <button class="btn btn-play" style="padding:10px 22px;" data-action-pkg="${esc(s.pkg)}" data-orig-label="Install" onclick="installPkg('${esc(s.pkg)}')">Install</button>
+                  <button class="btn btn-outline" style="padding:10px 18px;" onclick="openPkgPage('${esc(s.pkg)}')">View Page</button>
+                </div>
               </div>
             </div>
+            ${appProgressSlotHTML(s.pkg, '')}
           </div>
           <div class="hero-dots">
             ${heroSlides.map((sl, i) => `<button class="hero-dot ${i===heroIdx?'active':''}" onclick="heroIdx=${i};render()">${esc(sl.pkgObj.title)}</button>`).join('')}
@@ -2166,7 +2453,7 @@ function render() {
   } else if (currentView === 'apps') {
     if (appsLoadError) {
       renderSubbar([], true);
-      content.innerHTML = `<div class="panel" style="text-align:center;"><h3>Could not load Installed Apps</h3><p style="color:#5F6368;">${esc(appsLoadError)}</p><button class="btn btn-play" onclick="refreshApps().then(render)">Retry</button></div>`;
+      content.innerHTML = `<div class="panel" style="text-align:center;"><h3>Could not load Installed Apps</h3><p style="color:#5F6368;">${esc(appsLoadError)}</p><button class="btn btn-play" onclick="bumpIconBust();refreshApps().then(render)">Retry</button></div>`;
       return;
     }
     const base = visibleInstalledApps();
@@ -2186,7 +2473,7 @@ function render() {
             <input type="checkbox" ${showSystem?'checked':''} onchange="showSystem=this.checked;render()">
             Show system utilities
           </label>
-          <button class="btn btn-flat" onclick="refreshApps().then(render)">Refresh</button>
+          <button class="btn btn-flat" onclick="bumpIconBust();refreshApps().then(render)">Refresh</button>
         </div>
       </div>
       ${list.length ? renderCollection(list, false) : '<div class="empty">No matching installed apps.</div>'}
@@ -2194,21 +2481,10 @@ function render() {
   } else if (currentView === 'updates') {
     renderSubbar([], false);
     content.innerHTML = `
-      <div class="panel">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap;">
-          <div>
-            <h2 style="margin:0 0 4px 0;font-weight:500;">Debian App &amp; System Updates</h2>
-            <div style="font-size:13px;color:#5F6368;">${upgradable.length} package update(s) available</div>
-          </div>
-          <div style="display:flex;gap:8px;">
-            <button class="btn btn-flat" onclick="refreshUpgradable().then(render)">Check Again</button>
-            <button class="btn btn-play" onclick="runUpdateAll()">Update All</button>
-          </div>
-        </div>
-        ${upgradable.length ? `<div style="margin-top:16px;">${upgradable.map(u => `<div class="pkg-row"><b>${esc(u.name)}</b><span style="color:#5F6368;font-family:monospace;">${esc(u.version)}</span></div>`).join('')}</div>` : '<div style="margin-top:16px;color:#1A73E8;font-size:13px;">All installed Debian packages are up to date.</div>'}
-      </div>
+      <div class="panel" id="app-updates-panel"></div>
       <div class="panel" id="ota-panel"></div>
     `;
+    syncAppUpdatesPanel();
     syncOtaPanel();
   } else if (currentView === 'repos') {
     renderSubbar([], false);
@@ -2275,83 +2551,99 @@ function render() {
       content.innerHTML = '<div class="empty">Failed to load repositories.</div>';
     });
   }
+
+  syncInlineProgressBars();
 }
 
-// [B7.4] JS DETAIL PAGE, REPO/MOVE ACTIONS & OTA POLLING
+// [B7.4] JS DETAIL PAGE, INLINE PROGRESS, REPO ACTIONS & OTA POLLING
 function appTile(app) {
   return `
-    <div class="card">
-      <div class="card-click" onclick="openAppPage('${esc(app.id)}')">
-        <div class="card-icon-wrap"><img class="card-icon" loading="lazy" src="/api/icon/${encodeURIComponent(app.id)}" alt=""></div>
-        <div class="card-title" title="${esc(app.name)}">${esc(app.name)}</div>
-        <div class="card-meta">${esc(app.category)}</div>
+    <div class="card-wrap">
+      <div class="card">
+        <div class="card-click" onclick="openAppPage('${esc(app.id)}')">
+          <div class="card-icon-wrap"><img class="card-icon" loading="lazy" src="${bustIcon('/api/icon/' + encodeURIComponent(app.id))}" alt=""></div>
+          <div class="card-title" title="${esc(app.name)}">${esc(app.name)}</div>
+          <div class="card-meta">${esc(app.category)}</div>
+        </div>
+        <div class="card-actions">
+          <button class="btn btn-play btn-flex" data-action-app="${esc(app.id)}" data-orig-label="Open" onclick="launchApp('${esc(app.id)}')">Open</button>
+          <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
+        </div>
       </div>
-      <div class="card-actions">
-        <button class="btn btn-play btn-flex" onclick="launchApp('${esc(app.id)}')">Open</button>
-        <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
-      </div>
+      ${appProgressSlotHTML('', app.id)}
     </div>
   `;
 }
 
 function appListRow(app) {
   return `
-    <div class="list-row">
-      <div class="row-click" onclick="openAppPage('${esc(app.id)}')">
-        <img class="row-icon" loading="lazy" src="/api/icon/${encodeURIComponent(app.id)}" alt="">
-        <div class="row-info">
-          <div class="row-title">${esc(app.name)}</div>
-          <div class="row-meta">${esc(app.category)}</div>
-          <div class="row-desc">${esc(app.comment || app.binary)}</div>
+    <div class="list-row-wrap">
+      <div class="list-row">
+        <div class="row-click" onclick="openAppPage('${esc(app.id)}')">
+          <img class="row-icon" loading="lazy" src="${bustIcon('/api/icon/' + encodeURIComponent(app.id))}" alt="">
+          <div class="row-info">
+            <div class="row-title">${esc(app.name)}</div>
+            <div class="row-meta">${esc(app.category)}</div>
+            <div class="row-desc">${esc(app.comment || app.binary)}</div>
+          </div>
+        </div>
+        <div class="row-actions">
+          <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
+          <button class="btn btn-play" data-action-app="${esc(app.id)}" data-orig-label="Open" onclick="launchApp('${esc(app.id)}')">Open</button>
         </div>
       </div>
-      <div class="row-actions">
-        <button class="btn btn-flat" onclick="pinApp(${app.port}, '${esc(app.id)}')">Pin</button>
-        <button class="btn btn-play" onclick="launchApp('${esc(app.id)}')">Open</button>
-      </div>
+      ${appProgressSlotHTML('', app.id)}
     </div>
   `;
 }
 
 function storeTile(pkg) {
   const title = pkg.title || pkg.name;
-  const iconSrc = pkg.installed_id ? `/api/icon/${encodeURIComponent(pkg.installed_id)}` : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const rawIcon = pkg.installed_id ? `/api/icon/${encodeURIComponent(pkg.installed_id)}` : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const iconSrc = bustIcon(rawIcon);
   const clickFn = pkg.installed_id ? `openAppPage('${esc(pkg.installed_id)}')` : `openPkgPage('${esc(pkg.name)}')`;
   const btnHtml = pkg.installed_id
-    ? `<button class="btn btn-play btn-flex" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
-    : (pkg.installed ? `<button class="btn btn-flat btn-flex" onclick="${clickFn}">Installed</button>`
-                     : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+    ? `<button class="btn btn-play btn-flex" data-action-pkg="${esc(pkg.name)}" data-action-app="${esc(pkg.installed_id)}" data-orig-label="Open" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
+    : (pkg.installed ? `<button class="btn btn-flat btn-flex" data-action-pkg="${esc(pkg.name)}" data-orig-label="Installed" onclick="${clickFn}">Installed</button>`
+                     : `<button class="btn btn-play btn-flex" data-action-pkg="${esc(pkg.name)}" data-orig-label="Install" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
   return `
-    <div class="card">
-      <div class="card-click" onclick="${clickFn}">
-        <div class="card-icon-wrap"><img class="card-icon" loading="lazy" src="${iconSrc}" alt=""></div>
-        <div class="card-title" title="${esc(title)}">${esc(title)}</div>
-        <div class="card-meta">${esc(pkg.cat || 'Debian Package')}</div>
+    <div class="card-wrap">
+      <div class="card">
+        <div class="card-click" onclick="${clickFn}">
+          <div class="card-icon-wrap"><img class="card-icon" loading="lazy" src="${iconSrc}" alt=""></div>
+          <div class="card-title" title="${esc(title)}">${esc(title)}</div>
+          <div class="card-meta">${esc(pkg.cat || 'Debian Package')}</div>
+        </div>
+        <div class="card-actions">${btnHtml}</div>
       </div>
-      <div class="card-actions">${btnHtml}</div>
+      ${appProgressSlotHTML(pkg.name, pkg.installed_id || '')}
     </div>
   `;
 }
 
 function storeListRow(pkg) {
   const title = pkg.title || pkg.name;
-  const iconSrc = pkg.installed_id ? `/api/icon/${encodeURIComponent(pkg.installed_id)}` : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const rawIcon = pkg.installed_id ? `/api/icon/${encodeURIComponent(pkg.installed_id)}` : `/api/pkg-icon/${encodeURIComponent(pkg.name)}`;
+  const iconSrc = bustIcon(rawIcon);
   const clickFn = pkg.installed_id ? `openAppPage('${esc(pkg.installed_id)}')` : `openPkgPage('${esc(pkg.name)}')`;
   const btnHtml = pkg.installed_id
-    ? `<button class="btn btn-play" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
-    : (pkg.installed ? `<button class="btn btn-flat" onclick="${clickFn}">Installed</button>`
-                     : `<button class="btn btn-play" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
+    ? `<button class="btn btn-play" data-action-pkg="${esc(pkg.name)}" data-action-app="${esc(pkg.installed_id)}" data-orig-label="Open" onclick="launchApp('${esc(pkg.installed_id)}')">Open</button>`
+    : (pkg.installed ? `<button class="btn btn-flat" data-action-pkg="${esc(pkg.name)}" data-orig-label="Installed" onclick="${clickFn}">Installed</button>`
+                     : `<button class="btn btn-play" data-action-pkg="${esc(pkg.name)}" data-orig-label="Install" onclick="installPkg('${esc(pkg.name)}')">Install</button>`);
   return `
-    <div class="list-row">
-      <div class="row-click" onclick="${clickFn}">
-        <img class="row-icon" loading="lazy" src="${iconSrc}" alt="">
-        <div class="row-info">
-          <div class="row-title">${esc(title)}</div>
-          <div class="row-meta">${esc(pkg.cat || pkg.name)}</div>
-          <div class="row-desc">${esc(pkg.desc || 'Debian repository package')}</div>
+    <div class="list-row-wrap">
+      <div class="list-row">
+        <div class="row-click" onclick="${clickFn}">
+          <img class="row-icon" loading="lazy" src="${iconSrc}" alt="">
+          <div class="row-info">
+            <div class="row-title">${esc(title)}</div>
+            <div class="row-meta">${esc(pkg.cat || pkg.name)}</div>
+            <div class="row-desc">${esc(pkg.desc || 'Debian repository package')}</div>
+          </div>
         </div>
+        <div class="row-actions">${btnHtml}</div>
       </div>
-      <div class="row-actions">${btnHtml}</div>
+      ${appProgressSlotHTML(pkg.name, pkg.installed_id || '')}
     </div>
   `;
 }
@@ -2363,8 +2655,9 @@ async function openStorePage(type, id) {
   content.innerHTML = '<div class="empty">Loading store page...</div>';
 
   const qs = type === 'app' ? ('app_id=' + encodeURIComponent(id)) : ('pkg=' + encodeURIComponent(id));
-  const res = await fetch('/api/details?' + qs);
+  const res = await fetch('/api/details?' + qs, { cache: 'no-store' });
   const d = await res.json();
+  const detailIconUrl = bustIcon(d.icon_url);
 
   const tints = ['#1A73E8', '#174EA6', '#1967D2', '#185ABC', '#283593', '#0277BD'];
   let hash = 0;
@@ -2375,11 +2668,17 @@ async function openStorePage(type, id) {
   const similar = (d.installed ? allApps.filter(a => !a.is_system && a.id !== d.app_id && a.category === d.category)
                                : uninstalledFeatured().filter(f => f.name !== d.package && f.cat === d.category)).slice(0, 4);
 
-    const actionBtns = d.installed
-  ? `<button class="btn btn-outline btn-flex" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
+  let actionBtns = '';
+  if (d.app_id) {
+    actionBtns = `<button class="btn btn-outline btn-flex" data-action-pkg="${esc(d.package || '')}" data-action-app="${esc(d.app_id)}" data-orig-label="Uninstall" onclick="removeApp('${esc(d.app_id)}', '${esc(d.title)}')">Uninstall</button>
      <button class="btn btn-play btn-flex" onclick="launchApp('${esc(d.app_id)}')">Open</button>
-     <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>`
-  : `<button class="btn btn-play btn-flex" onclick="installPkg('${esc(d.package)}')">Install</button>`;
+     <button class="btn btn-flat" onclick="pinApp(${d.port}, '${esc(d.app_id)}')">Pin to Shelf</button>`;
+  } else if (d.installed) {
+    actionBtns = `<button class="btn btn-outline btn-flex" data-action-pkg="${esc(d.package || '')}" data-orig-label="Uninstall" onclick="removeApp('${esc(d.package)}', '${esc(d.title)}')">Uninstall</button>
+     <button class="btn btn-flat btn-flex" disabled>Installed (CLI / Library)</button>`;
+  } else {
+    actionBtns = `<button class="btn btn-play btn-flex" data-action-pkg="${esc(d.package || '')}" data-orig-label="Install" onclick="installPkg('${esc(d.package)}')">Install</button>`;
+  }
 
   const infoItems = [];
   if (d.package) infoItems.push(`<li>Package: <code>${esc(d.package)}</code> (${esc(d.arch)})</li>`);
@@ -2395,15 +2694,15 @@ async function openStorePage(type, id) {
   content.innerHTML = `
     <div class="sp-wrap">
       <div class="sp-hero" style="background:${heroBg};">
-        <div class="sp-hero-bg" id="sp-hero-bg" style="background-image:url('${d.icon_url}');"></div>
+        <div class="sp-hero-bg" id="sp-hero-bg" style="background-image:url('${detailIconUrl}');"></div>
         <div class="sp-nav">
           <button class="sp-circle-btn" onclick="goBackFromDetail()" title="Back">&#8592;</button>
           <button class="sp-circle-btn" onclick="document.getElementById('search-input').focus()" title="Search">&#128269;</button>
         </div>
-        <img class="sp-hero-geo" src="${d.icon_url}" alt="">
+        <img class="sp-hero-geo" src="${detailIconUrl}" alt="">
       </div>
       <div class="sp-head">
-        <img class="sp-icon" src="${d.icon_url}" alt="">
+        <img class="sp-icon" src="${detailIconUrl}" alt="">
         <div style="min-width:0;flex:1;">
           <h1 class="sp-title">${esc(d.title)}</h1>
           <div class="sp-pub">${esc(d.publisher)}</div>
@@ -2415,12 +2714,13 @@ async function openStorePage(type, id) {
         </div>
       </div>
       <div class="sp-actions">${actionBtns}</div>
+      ${appProgressSlotHTML(d.package || '', d.app_id || '')}
       <div class="sp-divider"></div>
       <div class="sp-badges">
         <div><div class="sp-stat-circle">${esc(d.download_size)}</div><div class="sp-stat-label">${d.installed ? 'Disk / Pkg' : 'Download'}</div></div>
         <div><div class="sp-stat-circle oct">${esc(shortVer)}</div><div class="sp-stat-label">Version</div></div>
         <div><div class="sp-stat-circle solid">&#10003;</div><div class="sp-stat-label">${esc(d.category)}</div></div>
-        <div><div class="sp-stat-circle solid" style="background:#4285F4;border-color:#4285F4;">${d.installed ? 'SHF' : 'DEB'}</div><div class="sp-stat-label">${d.installed ? 'Shelf Ready' : 'Debian Repo'}</div></div>
+        <div><div class="sp-stat-circle solid" style="background:#4285F4;border-color:#4285F4;">${d.app_id ? 'SHF' : 'DEB'}</div><div class="sp-stat-label">${d.app_id ? 'Shelf Ready' : 'Debian Repo'}</div></div>
       </div>
       <div class="sp-divider"></div>
       <p class="sp-tagline">${esc(d.summary)}</p>
@@ -2443,6 +2743,8 @@ async function openStorePage(type, id) {
       ` : ''}
     </div>
   `;
+
+  syncInlineProgressBars();
 
   if (d.package) {
     try {
@@ -2467,7 +2769,11 @@ function launchApp(appId) { fetch('/api/exec/' + encodeURIComponent(appId)); }
 function pinApp(port, appId) { window.open('http://127.0.0.1:' + port + '/pin?app=' + encodeURIComponent(appId), 'superos_pin_' + port); }
 
 async function installPkg(pkg) {
-  await fetch('/api/install/' + encodeURIComponent(pkg));
+  const res = await fetch('/api/install/' + encodeURIComponent(pkg), { cache: 'no-store' });
+  const data = await res.json().catch(() => null);
+  if (data && data.progress) {
+    applyProgressSnapshot(data.progress);
+  }
   pollProgress();
 }
 
@@ -2528,46 +2834,286 @@ async function removeFlatpakRemote(name, flag) {
   pollProgress();
 }
 
-async function removeApp(appId, name) { if (!confirm('Uninstall ' + name + '?')) return; await fetch('/api/remove/' + encodeURIComponent(appId)); pollProgress(); }
-async function runUpdateAll() { await fetch('/api/update'); pollProgress(); }
-function toggleLogs() { const el = document.getElementById('t-logs'); el.style.display = el.style.display === 'block' ? 'none' : 'block'; }
-function hideTaskBox() { document.getElementById('task-box').style.display = 'none'; }
+async function removeApp(appId, name) {
+  if (!confirm('Uninstall ' + name + '?')) return;
+  const res = await fetch('/api/remove/' + encodeURIComponent(appId), { cache: 'no-store' });
+  const data = await res.json().catch(() => null);
+  if (data && data.progress) {
+    applyProgressSnapshot(data.progress);
+  }
+  pollProgress();
+}
+
+async function runUpdateAll() {
+  const res = await fetch('/api/update', { cache: 'no-store' });
+  const data = await res.json().catch(() => null);
+  if (data && data.progress) {
+    applyProgressSnapshot(data.progress);
+  }
+  pollProgress();
+}
+
+function toggleLogs() {
+  const el = document.getElementById('t-logs');
+  el.style.display = el.style.display === 'block' ? 'none' : 'block';
+}
+
+function openTaskDetails(ev) {
+  if (ev) ev.stopPropagation();
+  taskBoxPinnedOpen = true;
+  const box = document.getElementById('task-box');
+  const logs = document.getElementById('t-logs');
+  box.style.display = 'block';
+  logs.style.display = 'block';
+  if (currentProgress) updateTaskBoxContents(currentProgress);
+}
+
+function hideTaskBox() {
+  taskBoxPinnedOpen = false;
+  if (currentProgress && currentProgress.last_done_status === 'error') {
+    dismissedErrorSeq = currentProgress.completed_seq || 0;
+  }
+  document.getElementById('task-box').style.display = 'none';
+  syncInlineProgressBars();
+}
+
+function getBlockTaskState(pkg, appId) {
+  const d = currentProgress;
+  if (!d) return null;
+
+  const matchesActive = !d.done && (
+    (pkg && d.pkg && d.pkg === pkg) ||
+    (appId && d.app_id && d.app_id === appId)
+  );
+  if (matchesActive) {
+    const pctNum = parseFloat(String(d.pct || '0').replace('%', '')) || 0;
+    const verb = d.action === 'remove' ? 'Uninstalling…' : 'Installing…';
+    return {
+      state: 'running',
+      label: verb,
+      pctText: pctNum > 2 ? `${Math.round(pctNum)}%` : '',
+      pctNum: pctNum,
+      indet: pctNum <= 2,
+      action: d.action || 'install',
+    };
+  }
+
+  const qItem = (d.queued_items || []).find(q =>
+    (pkg && q.pkg && q.pkg === pkg) ||
+    (appId && q.app_id && q.app_id === appId)
+  );
+  if (qItem) {
+    return {
+      state: 'queued',
+      label: qItem.action === 'remove' ? 'Queued for uninstall…' : 'Queued…',
+      pctText: '',
+      pctNum: 0,
+      indet: true,
+      action: qItem.action || 'install',
+    };
+  }
+
+  const matchesRecentError = d.done &&
+    d.last_done_status === 'error' &&
+    (d.completed_seq || 0) !== dismissedErrorSeq &&
+    (
+      (pkg && d.last_done_pkg && d.last_done_pkg === pkg) ||
+      (appId && d.last_done_app_id && d.last_done_app_id === appId)
+    );
+  if (matchesRecentError) {
+    return {
+      state: 'error',
+      label: d.last_done_action === 'remove' ? 'Uninstall failed' : 'Install failed',
+      pctText: 'Error',
+      pctNum: 100,
+      indet: false,
+      action: d.last_done_action || 'install',
+    };
+  }
+
+  return null;
+}
+
+function syncInlineProgressBars() {
+  document.querySelectorAll('.app-prog-under').forEach(slot => {
+    const pkg = slot.getAttribute('data-prog-pkg') || '';
+    const appId = slot.getAttribute('data-prog-app') || '';
+    const st = getBlockTaskState(pkg, appId);
+
+    if (!st) {
+      slot.classList.remove('active', 'error');
+      return;
+    }
+
+    slot.classList.add('active');
+    slot.classList.toggle('error', st.state === 'error');
+    const lbl = slot.querySelector('.app-prog-label');
+    const pct = slot.querySelector('.app-prog-pct');
+    const fill = slot.querySelector('.app-prog-fill');
+    if (lbl) lbl.textContent = st.label;
+    if (pct) pct.textContent = st.pctText;
+    if (fill) {
+      if (st.indet) {
+        fill.classList.add('indet');
+        fill.style.width = '';
+      } else {
+        fill.classList.remove('indet');
+        fill.style.width = Math.min(100, Math.max(0, st.pctNum)).toFixed(1) + '%';
+      }
+    }
+  });
+
+  document.querySelectorAll('button[data-action-pkg], button[data-action-app]').forEach(btn => {
+    const pkg = btn.getAttribute('data-action-pkg') || '';
+    const appId = btn.getAttribute('data-action-app') || '';
+    const orig = btn.getAttribute('data-orig-label') || btn.textContent;
+    const st = getBlockTaskState(pkg, appId);
+
+    if (st && (st.state === 'running' || st.state === 'queued')) {
+      btn.disabled = true;
+      if (st.state === 'queued') {
+        btn.textContent = 'Queued';
+      } else {
+        btn.textContent = st.action === 'remove' ? 'Removing…' : 'Installing…';
+      }
+    } else {
+      btn.disabled = false;
+      btn.textContent = orig;
+    }
+  });
+}
+
+function updateTaskBoxContents(data) {
+  const box = document.getElementById('task-box');
+  const pct = data.done ? (data.status === 'error' ? 'Failed' : 'Done') : (data.pct || '0%');
+  document.getElementById('t-title').innerText = data.task || data.last_done_task || 'Working...';
+  document.getElementById('t-pct').innerText = pct;
+  document.getElementById('t-fill').style.width = data.done ? '100%' : (data.pct || '0%');
+  document.getElementById('t-queue').innerText = (!data.done && data.queued && data.queued.length)
+    ? ('Queued: ' + data.queued.join(', '))
+    : (data.done ? (data.status === 'error' ? 'Task failed — see log below.' : 'Completed successfully.') : 'Running via APT...');
+  box.classList.toggle('error', data.status === 'error');
+  const logs = document.getElementById('t-logs');
+  logs.innerText = (data.logs || []).join('\n');
+  logs.scrollTop = logs.scrollHeight;
+}
+
+function applyProgressSnapshot(data) {
+  currentProgress = data;
+  const seq = Number(data.completed_seq || 0);
+  const completedNow = (seenCompletedSeq !== null && seq > seenCompletedSeq);
+  if (seenCompletedSeq === null) {
+    seenCompletedSeq = seq;
+  } else if (completedNow) {
+    seenCompletedSeq = seq;
+  }
+
+  // Relocated progress bars: app install/remove bars render inline under each app block;
+  // Debian system updates render inline inside the Updates panel.
+  // Keep floating #task-box strictly for repo operations or when manually expanded via Details.
+  const isRepoTask = (!data.done && data.action === 'repo') ||
+                     (data.done && data.last_done_action === 'repo' && completedNow);
+  const box = document.getElementById('task-box');
+  if (isRepoTask || taskBoxPinnedOpen) {
+    box.style.display = 'block';
+    updateTaskBoxContents(data);
+    if (isRepoTask && data.done && !taskBoxPinnedOpen && data.status !== 'error') {
+      setTimeout(() => { if (!taskBoxPinnedOpen && currentProgress && currentProgress.done) box.style.display = 'none'; }, 2500);
+    }
+  } else if (box.style.display === 'block' && !taskBoxPinnedOpen) {
+    box.style.display = 'none';
+  }
+
+  syncInlineProgressBars();
+  if (currentView === 'updates' && !detailRoute) {
+    syncAppUpdatesPanel();
+  }
+
+  return completedNow;
+}
 
 async function pollProgress() {
   try {
     const res = await fetch('/api/progress', { cache: 'no-store' });
+    if (!res.ok) return;
     const data = await res.json();
-    const box = document.getElementById('task-box');
-    const closeBtn = document.getElementById('t-close');
-
-    if (!data.done || (data.queued && data.queued.length > 0)) {
-      lastProgressDone = false;
-      box.style.display = 'block';
-      box.classList.remove('error');
-      closeBtn.style.display = 'none';
-      document.getElementById('t-title').innerText = data.task || 'Working...';
-      document.getElementById('t-pct').innerText = data.pct;
-      document.getElementById('t-fill').style.width = data.pct;
-      document.getElementById('t-queue').innerText = data.queued.length ? ('Queued: ' + data.queued.join(', ')) : 'Running via APT...';
-      const logs = document.getElementById('t-logs');
-      logs.innerText = (data.logs || []).join('\n');
-      logs.scrollTop = logs.scrollHeight;
-    } else if (!lastProgressDone) {
-      lastProgressDone = true;
-      document.getElementById('t-pct').innerText = data.status === 'error' ? 'Failed' : 'Done';
-      document.getElementById('t-fill').style.width = '100%';
-      document.getElementById('t-queue').innerText = data.status === 'error' ? 'Check Details for error.' : 'Completed successfully.';
-      const logs = document.getElementById('t-logs');
-      logs.innerText = (data.logs || []).join('\n');
-      closeBtn.style.display = 'inline-block';
-      if (data.status === 'error') { box.classList.add('error'); logs.style.display = 'block'; }
-      else setTimeout(() => { if (lastProgressDone) box.style.display = 'none'; }, 3000);
-      await Promise.all([refreshApps(), refreshFeatured(), refreshUpgradable()]);
-      if (detailRoute) openStorePage(detailRoute.type, detailRoute.id);
-      else render();
+    const completedNow = applyProgressSnapshot(data);
+    if (completedNow) {
+      await refreshAllData();
     }
   } catch (e) {}
 }
+
+function syncAppUpdatesPanel() {
+  const el = document.getElementById('app-updates-panel');
+  if (!el) return;
+
+  const d = currentProgress || { done: true, status: 'idle', pct: '0%', pkg: '', action: '', logs: [] };
+  const isSysUpdating = !d.done && d.pkg === '__system_update__';
+  const showSysBar = isSysUpdating || (d.done && d.last_done_pkg === '__system_update__' && (d.last_done_status === 'ok' || d.last_done_status === 'error'));
+  const pctNum = isSysUpdating ? (parseFloat(String(d.pct || '0').replace('%', '')) || 0) : 100;
+
+  let pillCls = 'ok', pillTxt = 'UP TO DATE';
+  if (appUpdatesChecking) { pillCls = 'avail'; pillTxt = 'CHECKING…'; }
+  else if (isSysUpdating) { pillCls = 'run'; pillTxt = 'UPDATING'; }
+  else if (appUpdatesError) { pillCls = 'err'; pillTxt = 'CHECK WARNING'; }
+  else if (upgradable.length > 0) { pillCls = 'avail'; pillTxt = `${upgradable.length} AVAILABLE`; }
+
+  const fillCls = isSysUpdating ? 'running' : (d.last_done_status === 'error' ? 'error' : 'ok');
+  const busy = appUpdatesChecking || isSysUpdating;
+  const lastLog = (d.logs && d.logs.length) ? d.logs[d.logs.length - 1] : '';
+
+  el.innerHTML = `
+    <div class="ota-head">
+      <div>
+        <h2 style="margin:0 0 4px 0;font-weight:500;">Debian App &amp; System Updates <span class="ota-pill ${pillCls}">${pillTxt}</span></h2>
+        <div style="font-size:13px;color:#5F6368;">
+          ${appUpdatesChecking ? 'Checking Debian repositories for package updates…' : `${upgradable.length} package update(s) available`}
+          ${appUpdatesLastChecked && !appUpdatesChecking ? ` &bull; Checked at ${esc(appUpdatesLastChecked)}` : ''}
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-flat" ${busy ? 'disabled' : ''} onclick="checkAppUpdates()">${appUpdatesChecking ? '<span class="ota-spin"></span>Checking…' : 'Check Again'}</button>
+        <button class="btn btn-play" ${busy ? 'disabled' : ''} onclick="runUpdateAll()">${isSysUpdating ? '<span class="ota-spin"></span>Updating…' : 'Update All'}</button>
+      </div>
+    </div>
+
+    ${appUpdatesChecking ? `
+      <div class="ota-checking-bar">
+        Refreshing Debian package lists &amp; checking for app updates…
+        <div class="ota-indet-track"><div class="ota-indet-fill"></div></div>
+      </div>
+    ` : ''}
+
+    ${appUpdatesError ? `<div style="margin-top:10px;font-size:12px;color:#C5221F;">${esc(appUpdatesError)}</div>` : ''}
+
+    ${showSysBar ? `
+      <div style="margin-top:14px;">
+        <div class="ota-track"><div class="ota-fill ${fillCls}" style="width:${Math.min(100, Math.max(0, pctNum)).toFixed(1)}%;"></div></div>
+        <div class="ota-meta-row">
+          <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(isSysUpdating ? (lastLog || 'Upgrading Debian packages…') : (d.last_done_status === 'error' ? 'System update failed — see details' : 'Debian packages updated successfully.'))}</span>
+          <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+            <b>${pctNum.toFixed(0)}%</b>
+            <button class="btn btn-flat" style="padding:3px 8px;font-size:10px;" onclick="toggleAppUpdateLogs()">${appUpdateLogsOpen ? 'Hide Log' : 'Details'}</button>
+          </div>
+        </div>
+        <div class="ota-log ${appUpdateLogsOpen ? 'open' : ''}" id="app-update-log-box">${esc((d.logs || []).join('\n'))}</div>
+      </div>
+    ` : ''}
+
+    ${upgradable.length
+      ? `<div style="margin-top:16px;">${upgradable.map(u => `<div class="pkg-row"><b>${esc(u.name)}</b><span style="color:#5F6368;font-family:monospace;">${esc(u.version)}</span></div>`).join('')}</div>`
+      : (!appUpdatesChecking ? '<div style="margin-top:16px;color:#1A73E8;font-size:13px;">All installed Debian packages are up to date.</div>' : '')
+    }
+  `;
+
+  if (appUpdateLogsOpen) {
+    const lb = document.getElementById('app-update-log-box');
+    if (lb) lb.scrollTop = lb.scrollHeight;
+  }
+}
+
+function toggleAppUpdateLogs() { appUpdateLogsOpen = !appUpdateLogsOpen; syncAppUpdatesPanel(); }
 
 function fmtSize(b) {
   if (!b) return '';
@@ -2703,7 +3249,7 @@ async function rebootHost() {
   document.body.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100vh;font-family:Roboto,sans-serif;background:#F1F3F4;color:#202124;"><h2>Rebooting ChromiumOS Super…</h2></div>';
 }
 
-setInterval(pollProgress, 900);
+setInterval(pollProgress, 750);
 setInterval(() => { if (otaState.running || (currentView === 'updates' && !detailRoute)) pollOta(); }, 800);
 init();
 </script>
@@ -2796,7 +3342,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    # --- [B8.1] POST ROUTES (OTA, MOVE, REPOS) ---
+    # --- [B8.1] POST ROUTES (OTA & REPOS) ---
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         qs = urllib.parse.parse_qs(parsed.query)
@@ -2831,7 +3377,6 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
-        
         if parsed.path == "/api/repos/apt/add":
             name = re.sub(r"[^a-zA-Z0-9_-]", "", str(body_json.get("name", "")).strip())
             line = str(body_json.get("line", "")).strip()
@@ -2851,7 +3396,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 (["sudo", "/bin/sh", "-c", " && ".join(cmds)], 5.0, 35.0),
                 (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 35.0, 99.0),
             ]
-            queue_apt_task(f"Adding APT repo: {name}", f"repo:{name}", steps)
+            queue_apt_task(f"Adding APT repo: {name}", f"repo:{name}", steps, action="repo")
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2866,7 +3411,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 (["sudo", "/bin/sh", "-c", f"printf '%s\\n' {shlex.quote(content)} > {shlex.quote(list_path)}"], 5.0, 30.0),
                 (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 30.0, 99.0),
             ]
-            queue_apt_task(f"Updating APT repo: {fname}", f"editrepo:{fname}", steps)
+            queue_apt_task(f"Updating APT repo: {fname}", f"editrepo:{fname}", steps, action="repo")
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2879,7 +3424,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 (["sudo", "rm", "-f", f"/etc/apt/sources.list.d/{fname}"], 5.0, 30.0),
                 (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 30.0, 99.0),
             ]
-            queue_apt_task(f"Removing APT repo: {fname}", f"rmrepo:{fname}", steps)
+            queue_apt_task(f"Removing APT repo: {fname}", f"rmrepo:{fname}", steps, action="repo")
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2893,7 +3438,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 (["sudo", "flatpak", "remote-add", "--if-not-exists", "--system", name, url], 5.0, 50.0),
                 (["flatpak", "remote-add", "--if-not-exists", "--user", name, url], 50.0, 99.0),
             ]
-            queue_apt_task(f"Adding Flatpak remote: {name}", f"fp:{name}", steps)
+            queue_apt_task(f"Adding Flatpak remote: {name}", f"fp:{name}", steps, action="repo")
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2905,7 +3450,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self._send(400, "application/json", json.dumps({"error": "Provide a valid remote name and URL."}))
                 return
             cmd = (["sudo"] if flag == "--system" else []) + ["flatpak", "remote-modify", flag, name, f"--url={url}"]
-            queue_apt_task(f"Updating Flatpak remote: {name}", f"editfp:{name}", [(cmd, 10.0, 99.0)])
+            queue_apt_task(f"Updating Flatpak remote: {name}", f"editfp:{name}", [(cmd, 10.0, 99.0)], action="repo")
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2916,7 +3461,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self._send(400, "application/json", json.dumps({"error": "Invalid remote parameters."}))
                 return
             cmd = (["sudo"] if flag == "--system" else []) + ["flatpak", "remote-delete", "--force", flag, name]
-            queue_apt_task(f"Removing Flatpak remote: {name}", f"rmfp:{name}", [(cmd, 10.0, 99.0)])
+            queue_apt_task(f"Removing Flatpak remote: {name}", f"rmfp:{name}", [(cmd, 10.0, 99.0)], action="repo")
             self._send(200, "application/json", json.dumps({"ok": True}))
             return
 
@@ -2949,7 +3494,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             app_id = qs.get("app", [None])[0]
             app = get_app_by_id(app_id) if app_id else None
             if not app:
-                app = next((a for a in get_installed_apps() if a["port"] == req_port), None)
+                app = next((a for a in get_installed_apps(force=True) if a["port"] == req_port), None)
             if not app:
                 self._send(404, "text/html; charset=utf-8", "<h3>App not found. Re-pin it from ChromiumOS Super Store.</h3>")
                 return
@@ -2957,7 +3502,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             q_id = urllib.parse.quote(app["id"])
             if parsed.path == "/icon.png":
                 png_bytes, mime = get_app_icon_bytes(app, force_png=True)
-                self._send(200, mime, png_bytes, cache="public, max-age=3600")
+                self._send(200, mime, png_bytes, cache="no-cache")
                 return
             if parsed.path == "/manifest.json":
                 manifest = {
@@ -2987,7 +3532,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
 
         # --- [B8.3] GET ROUTES (STORE UI & JSON API) ---
         if parsed.path in ("/", "/index.html"):
-            self._send(200, "text/html; charset=utf-8", STORE_HTML)
+            invalidate_icon_and_app_caches(clear_remote_misses=True)
+            self._send(200, "text/html; charset=utf-8", STORE_HTML, cache="no-store, no-cache, must-revalidate")
             return
 
         if parsed.path == "/manifest.json":
@@ -3007,15 +3553,15 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/repos":
-            self._send(200, "application/json", json.dumps(list_repositories()))
+            self._send(200, "application/json", json.dumps(list_repositories()), cache="no-store")
             return
 
         if parsed.path == "/api/apps":
-            self._send(200, "application/json", json.dumps(get_installed_apps(force=True)))
+            self._send(200, "application/json", json.dumps(get_installed_apps(force=True)), cache="no-store")
             return
 
         if parsed.path == "/api/featured":
-            apps = get_installed_apps()
+            apps = get_installed_apps(force=True)
             out = []
             for item in CURATED_APPS:
                 target_bin = (item.get("bin") or item["name"]).lower()
@@ -3031,26 +3577,26 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 )
                 is_inst = (match is not None) or (shutil.which(target_bin) is not None)
                 out.append({**item, "installed": is_inst, "installed_id": match["id"] if match else None})
-            self._send(200, "application/json", json.dumps(out))
+            self._send(200, "application/json", json.dumps(out), cache="no-store")
             return
 
         if parsed.path.startswith("/api/icon/"):
             app_id = urllib.parse.unquote(parsed.path[len("/api/icon/"):])
             app = get_app_by_id(app_id)
             raw, mime = get_app_icon_bytes(app, force_png=False)
-            self._send(200, mime, raw, cache="public, max-age=3600")
+            self._send(200, mime, raw, cache="no-store, no-cache, must-revalidate")
             return
 
         if parsed.path.startswith("/api/pkg-icon/"):
             pkg_name = urllib.parse.unquote(parsed.path[len("/api/pkg-icon/"):])
             raw, mime = get_pkg_icon_bytes(pkg_name)
-            self._send(200, mime, raw, cache="public, max-age=3600")
+            self._send(200, mime, raw, cache="no-store, no-cache, must-revalidate")
             return
 
         if parsed.path == "/api/details":
             pkg_name = qs.get("pkg", [""])[0]
             app_id = qs.get("app_id", [""])[0]
-            self._send(200, "application/json", json.dumps(get_package_details(pkg_name, app_id)))
+            self._send(200, "application/json", json.dumps(get_package_details(pkg_name, app_id)), cache="no-store")
             return
 
         if parsed.path.startswith("/api/screenshots/"):
@@ -3074,7 +3620,7 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self._send(200, "application/json", "[]")
                 return
             try:
-                apps = get_installed_apps()
+                apps = get_installed_apps(force=True)
                 res = subprocess.run(["apt-cache", "search", "--", q], capture_output=True, text=True, timeout=10)
                 results = []
                 for line in res.stdout.splitlines()[:40]:
@@ -3082,17 +3628,21 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                         name, desc = line.split(" - ", 1)
                         n = name.strip()
                         nl = n.lower()
-                        match = next((a for a in apps if a["id"].lower() == nl or os.path.basename(a["binary"]).lower() == nl), None)
                         cur = CURATED_BY_NAME.get(nl)
+                        target_bin = (cur.get("bin") if cur else nl).lower()
+                        match = next(
+                            (a for a in apps if a["id"].lower() in (nl, target_bin) or os.path.basename(a["binary"]).lower() in (nl, target_bin)),
+                            None,
+                        )
                         results.append({
                             "name": n,
                             "title": cur["title"] if cur else n,
                             "cat": cur["cat"] if cur else "Debian Package",
                             "desc": desc.strip(),
-                            "installed": (match is not None) or (shutil.which(n) is not None),
+                            "installed": (match is not None) or (shutil.which(target_bin) is not None),
                             "installed_id": match["id"] if match else None,
                         })
-                self._send(200, "application/json", json.dumps(results))
+                self._send(200, "application/json", json.dumps(results), cache="no-store")
             except Exception:
                 self._send(500, "application/json", "[]")
             return
@@ -3103,8 +3653,8 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 self._send(400, "application/json", json.dumps({"error": "Invalid package"}))
                 return
             cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "install", "-y", "--", pkg]
-            queue_apt_task(f"Installing {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=True)
-            self._send(200, "application/json", json.dumps({"queued": pkg}))
+            _, snap = queue_apt_task(f"Installing {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=True, action="install")
+            self._send(200, "application/json", json.dumps({"queued": pkg, "progress": snap}), cache="no-store")
             return
 
         if parsed.path.startswith("/api/remove/"):
@@ -3112,11 +3662,36 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
             app = get_app_by_id(app_id)
             pkg = resolve_debian_package(app) if app else app_id
             cmd = ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "remove", "--purge", "-y", "--", pkg]
-            queue_apt_task(f"Uninstalling {pkg}", pkg, [(cmd, 2.0, 99.0)], update_if_stale=False)
-            self._send(200, "application/json", json.dumps({"queued": pkg}))
+            _, snap = queue_apt_task(
+                f"Uninstalling {pkg}",
+                pkg,
+                [(cmd, 2.0, 99.0)],
+                update_if_stale=False,
+                action="remove",
+                app_id=app["id"] if app else app_id,
+            )
+            self._send(200, "application/json", json.dumps({"queued": pkg, "progress": snap}), cache="no-store")
             return
 
         if parsed.path == "/api/upgradable":
+            refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+            err_msg = ""
+            if refresh:
+                with apt_lock:
+                    apt_busy = not install_progress["done"]
+                if apt_busy:
+                    err_msg = "APT is currently busy with another task; showing cached update list."
+                else:
+                    try:
+                        upd = subprocess.run(
+                            ["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"],
+                            capture_output=True, text=True, timeout=35,
+                        )
+                        if upd.returncode != 0:
+                            err_msg = (upd.stderr or upd.stdout or "apt-get update failed").strip().splitlines()[-1][:180]
+                    except Exception as e:
+                        err_msg = f"Repository refresh error: {e}"
+
             pkgs = []
             try:
                 res = subprocess.run(["apt", "list", "--upgradable"], capture_output=True, text=True, timeout=10)
@@ -3126,7 +3701,12 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                         pkgs.append({"name": line.split("/", 1)[0], "version": parts[1] if len(parts) > 1 else ""})
             except Exception:
                 pass
-            self._send(200, "application/json", json.dumps({"packages": pkgs, "host_version": _get_host_version()}))
+            self._send(
+                200,
+                "application/json",
+                json.dumps({"packages": pkgs, "host_version": _get_host_version(), "error": err_msg}),
+                cache="no-store",
+            )
             return
 
         if parsed.path == "/api/update":
@@ -3134,27 +3714,24 @@ class HubHandler(http.server.BaseHTTPRequestHandler):
                 (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "update", "-y"], 2.0, 25.0),
                 (["sudo", "env", "DEBIAN_FRONTEND=noninteractive", "apt-get", "-o", "APT::Status-Fd=1", "upgrade", "-y"], 25.0, 99.0),
             ]
-            queue_apt_task("Updating Debian Packages", "__system_update__", steps, update_if_stale=False)
-            self._send(200, "application/json", json.dumps({"ok": True}))
+            _, snap = queue_apt_task("Updating Debian Packages", "__system_update__", steps, update_if_stale=False, action="update")
+            self._send(200, "application/json", json.dumps({"ok": True, "progress": snap}), cache="no-store")
             return
 
         if parsed.path == "/api/ota/check":
             force = qs.get("force", ["0"])[0] in ("1", "true", "yes")
-            self._send(200, "application/json", json.dumps(check_ota_release(force=force)))
+            self._send(200, "application/json", json.dumps(check_ota_release(force=force)), cache="no-store")
             return
 
         if parsed.path == "/api/ota/status":
             with ota_lock:
                 payload = dict(ota_state)
                 payload["logs"] = list(ota_state["logs"])
-            self._send(200, "application/json", json.dumps(payload))
+            self._send(200, "application/json", json.dumps(payload), cache="no-store")
             return
 
         if parsed.path == "/api/progress":
-            with apt_lock:
-                payload = dict(install_progress)
-                payload["logs"] = list(install_progress["logs"])
-            self._send(200, "application/json", json.dumps(payload))
+            self._send(200, "application/json", json.dumps(get_progress_snapshot()), cache="no-store")
             return
 
         self._send(404, "text/plain", "Not Found")
